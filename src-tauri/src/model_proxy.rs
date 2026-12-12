@@ -344,6 +344,70 @@ async fn fetch_once(
     }
 }
 
+/// 经 Rust 侧下载一个 URL 的二进制内容并编码为 base64（图像接口返回 `url` 而非 `b64_json` 时的兜底）。
+///
+/// 图片是二进制，走 [`model_fetch`] 的 UTF-8 文本通道会把非法字节替换成替换字符、无法还原原图，
+/// 因此单独提供按字节读取的命令，返回体 `body` 为 base64 编码。
+#[tauri::command]
+pub async fn model_fetch_base64(
+    app: AppHandle,
+    request_id: String,
+    url: String,
+    key: String,
+    timeout_secs: Option<u64>,
+) -> Result<ModelFetchResult, String> {
+    let cancel = app.state::<ModelProxyState>().begin(&request_id);
+    let timeout = timeout_secs.map(|seconds| std::time::Duration::from_secs(seconds.clamp(1, 600)));
+    let result = fetch_bytes(&url, &key, timeout, cancel).await;
+    app.state::<ModelProxyState>().finish(&request_id);
+    result
+}
+
+/// 二进制下载本体：按字节读取并 base64 编码，取消与超时同样覆盖响应体。
+async fn fetch_bytes(
+    url: &str,
+    key: &str,
+    timeout: Option<std::time::Duration>,
+    mut cancel: oneshot::Receiver<()>,
+) -> Result<ModelFetchResult, String> {
+    let mut builder = client_for(url)
+        .get(url)
+        .header(reqwest::header::ACCEPT, "*/*");
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    if !key.is_empty() {
+        builder = builder.bearer_auth(key);
+    }
+
+    let fetch = async {
+        let response = builder
+            .send()
+            .await
+            .map_err(|error| fetch_error("请求", error))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| fetch_error("读取响应", error))?;
+        Ok(ModelFetchResult {
+            status,
+            body: crate::cache::base64_encode(&bytes),
+            aborted: false,
+        })
+    };
+    tokio::select! {
+        _ = &mut cancel => {
+            return Ok(ModelFetchResult {
+                status: 0,
+                body: String::new(),
+                aborted: true,
+            });
+        }
+        result = fetch => result,
+    }
+}
+
 /// Preserve the cause of a failed connection instead of displaying only the request URL.
 fn fetch_error(stage: &str, error: reqwest::Error) -> String {
     use std::error::Error;

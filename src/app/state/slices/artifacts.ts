@@ -32,13 +32,13 @@ type PreviewSource = Exclude<FileLocation, { kind: "absolute" }>;
 type ActivePreview = NonNullable<AppStore["activeArtifact"]>;
 
 /** 复用产物和工作区的读取通道，保留预览文件的实际来源。 */
-async function readPreview(source: PreviewSource, artifacts: AppStore["artifacts"]): Promise<ActivePreview> {
+async function readPreview(source: PreviewSource, artifacts: AppStore["artifacts"], cacheDir: string): Promise<ActivePreview> {
   const name = source.kind === "artifact" ? source.name : source.path.split("/").at(-1)!;
   const meta = source.kind === "artifact" ? artifacts.find((item) => item.name === name) : undefined;
   const kind = meta?.kind ?? artifactKind(name);
   const preview = { source, name, kind, bytes: meta?.bytes ?? 0, modifiedAt: meta?.modifiedAt ?? 0, content: "", objectUrl: null };
 
-  if (kind === "video") return { ...preview, objectUrl: await videoPreviewUrl(source) };
+  if (kind === "video") return { ...preview, objectUrl: await videoPreviewUrl(source, cacheDir) };
   if (kind === "image" || kind === "pdf") {
     const bytes = source.kind === "artifact" ? await readArtifactBytes(source.dir, name) : await readFileBytes(source);
     const objectUrl = URL.createObjectURL(new Blob([bytes], { type: artifactMime(name) }));
@@ -188,7 +188,7 @@ export const createArtifactsSlice: StoreSlice<
         return;
       }
       try {
-        const preview = await readPreview({ kind: "artifact", dir: artifactDir, name }, state.artifacts);
+        const preview = await readPreview({ kind: "artifact", dir: artifactDir, name }, state.artifacts, state.cachePath ?? "");
         if (isCurrent()) replacePreview(preview);
         else revokeObjectUrl(preview.objectUrl);
       } catch (error) {
@@ -209,7 +209,7 @@ export const createArtifactsSlice: StoreSlice<
           target = resolveMarkdownLinkTarget(href, { artifacts, artifactDir, workspacePath });
         }
         if (!target || target.kind === "absolute") throw new Error("文件不存在或不在当前会话目录内。");
-        const preview = await readPreview(target, artifacts);
+        const preview = await readPreview(target, artifacts, state.cachePath ?? "");
         if (!isCurrent()) {
           revokeObjectUrl(preview.objectUrl);
           return;

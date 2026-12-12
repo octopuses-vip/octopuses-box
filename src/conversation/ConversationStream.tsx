@@ -21,6 +21,7 @@ import { QuestionCard } from "./blocks/QuestionCard";
 import { ReasoningBlock } from "./blocks/ReasoningBlock";
 import { SourcesCard } from "./blocks/SourcesCard";
 import { VideoJobCard } from "../video/VideoJobCard";
+import { SubagentToolCard } from "./blocks/SubagentToolCard";
 import { ToolCallCard } from "./blocks/ToolCallCard";
 import { UsageCard } from "./blocks/UsageCard";
 import { UserMessage } from "./blocks/UserMessage";
@@ -88,6 +89,7 @@ function renderItem(
     case "tool_call":
       if (item.kind === "plan" && item.plan?.length) return <PlanCard key={item.id} steps={item.plan} />;
       if (item.kind === "video_gen") return <VideoJobCard key={item.id} item={item} />;
+      if (item.kind === "subagent" && item.subagent) return <SubagentToolCard key={item.id} item={item} />;
       return (
         <ToolCallCard
           key={item.id}

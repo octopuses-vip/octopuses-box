@@ -84,3 +84,13 @@ export function trainingRecord(source: KnowledgeSource, format: TrainingFormat):
   };
   return { messages };
 }
+
+/** 预训练按来源保留原文，不使用有重叠的检索片段，也不要求会话消息成对。 */
+export function pretrainingRecord(source: KnowledgeSource): { text: string } | null {
+  const isBlank = (text: string) => /^[\p{White_Space}\uFEFF]*$/u.test(text);
+  if (source.kind === "document") return isBlank(source.body) ? null : { text: source.body };
+  const messages = source.messages
+    .filter((message) => !isBlank(message.content))
+    .map((message) => `${message.role === "user" ? "用户" : "助手"}：${message.content}`);
+  return messages.length ? { text: messages.join("\n\n") } : null;
+}

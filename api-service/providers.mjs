@@ -203,8 +203,20 @@ async function transcribe({ input, model, signal, saveArtifact }) {
 /** Preserve the actual format of the returned image when it is saved. */
 async function image({ input, model, signal, saveArtifact }) {
   const result = await modelJSON(model, '/images/generations', signal,
-    { model: model.code, prompt: input.prompt, size: input.size, n: 1 }, 28 * MiB, 300_000);
-  const encoded = result?.data?.[0]?.b64_json;
+    { model: model.code, prompt: input.prompt, size: input.size, n: 1, response_format: 'b64_json' }, 28 * MiB, 300_000);
+  let encoded = result?.data?.[0]?.b64_json;
+  // 上游忽略 response_format、只回 url 时，下载远程图片并转成 base64 兜底
+  if (typeof encoded !== 'string' || !encoded.length) {
+    const url = result?.data?.[0]?.url;
+    if (typeof url === 'string' && url.length) {
+      const response = await requireSuccess(await fetch(url, { signal }));
+      const downloaded = Buffer.from(await response.arrayBuffer());
+      if (downloaded.length > 28 * MiB) {
+        throw new ApiError(502, 'invalid_image_response', '图片模型返回的图片过大。');
+      }
+      encoded = downloaded.toString('base64');
+    }
+  }
   if (typeof encoded !== 'string' || !encoded.length || encoded.length > 28 * MiB
     || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
     throw new ApiError(502, 'invalid_image_response', '图片模型未返回有效的 b64_json。');

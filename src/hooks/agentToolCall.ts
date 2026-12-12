@@ -91,6 +91,7 @@ import {
   clipSubagentOutput,
   parseSubagentArgs,
 } from "../tools/subagent";
+import { observeSubagentProgress } from "./subagentProgress";
 import { lastAssistantReply } from "../automations/suggestions";
 
 /**
@@ -292,8 +293,15 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
                 childId,
                 subagentApprovalMirrors.get(threadId) ?? threadId,
               );
+              const stopProgress = observeSubagentProgress(childId, startedAt, (progress) => {
+                patch(itemId, (item) => item.type === "tool_call"
+                  ? { ...item, subagent: progress } : item);
+              });
               // 中断联动：父运行被停止时一并中止子会话，避免留下无人回收的后台运行
-              const abortChild = () => runSlot(childId).abort?.abort();
+              const abortChild = () => {
+                stopProgress();
+                runSlot(childId).abort?.abort();
+              };
               controller.signal.addEventListener("abort", abortChild, { once: true });
               if (controller.signal.aborted) abortChild();
               try {
@@ -324,6 +332,7 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
                   output = "子代理未返回任何内容。";
                 }
               } finally {
+                stopProgress();
                 subagentApprovalMirrors.delete(childId);
                 controller.signal.removeEventListener("abort", abortChild);
               }

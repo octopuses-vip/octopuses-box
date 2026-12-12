@@ -379,11 +379,45 @@ fn export_sources(conn: &Connection, action: &Value) -> Result<Vec<Source>, Stri
         .map_err(|e| e.to_string())
 }
 
+/// 直接从来源生成语料，不使用重叠分块或问答配对；保留非空正文中的原始空白。
+fn pretraining_record(source: &Source) -> Option<Value> {
+    let is_blank = |text: &str| {
+        text.chars()
+            .all(|ch| ch.is_whitespace() || ch == '\u{feff}')
+    };
+    if source.kind == "document" {
+        return (!is_blank(&source.body)).then(|| json!({"text":source.body}));
+    }
+    let mut text = String::new();
+    for message in &source.messages {
+        if is_blank(&message.content) {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(if message.role == "user" {
+            "用户："
+        } else {
+            "助手："
+        });
+        text.push_str(&message.content);
+    }
+    (!text.is_empty()).then(|| json!({"text":text}))
+}
+
 /// 函数级说明（开发者 Jan）：执行 export 的单一职责，并返回可供调用方继续处理的结果。
 fn export(conn: &Connection, action: &Value) -> Result<Value, String> {
     let format = field(action, "format")?;
-    if !["messages", "alpaca", "sharegpt", "documents"].contains(&format) {
+    if !["messages", "alpaca", "sharegpt", "documents", "pretraining"].contains(&format) {
         return Err("未知导出格式".into());
+    }
+    if format == "pretraining"
+        && !action["sources"]
+            .as_array()
+            .is_some_and(|sources| !sources.is_empty())
+    {
+        return Err("没有可导出的资料，请至少勾选一条".into());
     }
     let path = Path::new(field(action, "path")?);
     let name = path.file_name().ok_or("无效导出路径")?.to_string_lossy();
@@ -394,7 +428,13 @@ fn export(conn: &Connection, action: &Value) -> Result<Value, String> {
         let mut count = 0;
         let mut skipped = 0;
         for source in sources {
-            let line = if format != "documents" {
+            let line = if format == "pretraining" {
+                let Some(record) = pretraining_record(&source) else {
+                    skipped += 1;
+                    continue;
+                };
+                record
+            } else if format != "documents" {
                 if source.kind != "conversation" {
                     continue;
                 }

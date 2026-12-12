@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2ea44f" />
-  <img alt="version" src="https://img.shields.io/badge/version-0.47.81-blue" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.47.82-blue" />
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" />
   <img alt="tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" />
   <img alt="react" src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black" />
@@ -82,6 +82,7 @@ octopuses 面向需要统一管理大模型接入的组织与个人。它把「�
 - **向量语义检索**：可选下载并启用 BGE-small-zh-v1.5（INT8 ONNX，约 24.6 MB），逐文件校验 SHA-256，使用本地 ONNX WASM 推理，运行期不依赖网络。
 - **知识库 RAG**：模型可主动调用只读工具 `knowledge_search`；设置页可开启「对话自动检索」，每轮请求前自动召回相关片段并注入系统提示。
 - **训练数据导出**：支持 messages JSONL（默认）/ Alpaca JSONL / ShareGPT JSONL，可预览结构；文档另可导出原始资料 JSONL。
+- **预训练语料生成**：在知识库选择「生成预训练数据」，勾选会话或上传文档后，本地导出 UTF-8 JSONL，每条来源一行 `{"text":"…"}`。不调用模型，不自动脱敏或划分数据集。
 - **知识文档导出**：按项目、会话勾选后整理为独立 Markdown 文件，整批成功后才发布，不覆盖历史导出。
 - **导出质量评审**：可选启用模型清洗，只允许剔除消息或遮盖敏感原文，不允许补写答案；长会话按完整问答轮次自动分批。
 
@@ -113,7 +114,7 @@ octopuses 面向需要统一管理大模型接入的组织与个人。它把「�
 - **图像生成**：在「设置 → 模型与连接 → 图片生成模型」中选择独立的出图模型，`generate_image` 使用所选模型的地址、密钥和模型名调用 `/images/generations` 并保存图片；选择会在重启后保留。自动模式沿用当前对话服务的图片模型探测。本地模式可先在 `models.json` 中添加图片模型条目；所选模型下架或未授权时提示重新配置，不会自动改用其他模型。
 - **音视频转文字**：在「设置 → 模型与连接 → 音频转文字模型」选择支持语音识别的模型。支持自动识别 `qwen3-asr`、`Qwen/Qwen3-ASR-0.6B`、`Qwen/Qwen3-ASR-1.7B` 等模型名；仅有一个已授权语音模型时，转写窗口、麦克风和 Agent 工具共用自动选择。输入区音频图标可选择文件、编辑结果后插入输入框；添加、粘贴或拖入音视频会保留原文件附件、原始文件名和大小，在本地会话缓存 `sessions/attachments/audio/` 中保存未经转换的副本，不自动上传或转写。需要识别内容时，明确输入“转成文字”“整理录音”等要求；转写文字另存为产物，原附件保持不变。桌面端直接按文件路径读取音轨，不设置原文件大小或时长门槛；本地解码后按安静位置优先切成每段不超过 20 MB、最长 5 分钟的独立 WAV，逐段上传所选语音服务并合并全文，无需安装 ffmpeg。支持 MP3、WAV、M4A/AAC、ALAC、FLAC、OGG/Vorbis，以及 MP4、WebM 中解码器支持的音轨；不支持的编码会明确提示。临时音轨在完成、失败或取消后清理，已完成段落的文字保存在缓存目录 `temp/audio-transcriptions/`，同一文件、模型和账号下重试或重启可继续进度；源文件修改后重新识别。清理临时缓存会删除恢复记录。Agent 可经既有审批链路调用 `transcribe_audio`，对当前会话的音视频附件传入 `attachmentId`，对其他本地文件传入绝对路径或项目相对路径 `path`（二选一），完整文字写入会话产物目录，长结果通过 `offset` 分页读取。模型看到文字，原始音视频留在本机。转写服务使用 `/audio/transcriptions`，本地模式可在 `models.json` 中添加服务提供的语音识别模型条目；接口见 [OpenAI 官方音频转写文档](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create)。
 - **视频生成**：在设置的「视频生成模型」中选择支持 OpenAI Videos 格式的已授权模型，基础地址填到 `/v1`（例如 `https://gateway.example.com/v1`）。新任务使用 `POST /videos` 提交 JSON，请求字段为 `model`、`prompt`、可选的 `seconds`（正整数秒字符串）和 `size`（`宽x高`，例如 `832x480`）。时长与尺寸的范围以所选模型为准；参考图通过 `input_reference.image_url` 的 data URL 传递。客户端经 `GET /videos/{id}` 查询任务，完成后带鉴权请求 `GET /videos/{id}/content` 下载 MP4。查询进度每次最多等待 30 秒；暂时断网、限流或服务端故障会保留原任务，按 5、10、20 秒间隔最多自动重试 3 次，下载中断或已完成任务的文件暂时不存在时也会重试。仍无法恢复时结束本轮等待，可在任务卡继续原任务；不会自动重新提交生成请求。历史任务按记录的旧协议继续查询。本地模式可将视频模型作为独立条目加入缓存目录的 `models.json`。保留日常聊天模型作为默认模型。
-  在聊天中输入 `/video 海边日出，镜头缓慢向前移动` 直接生成短片，或用自然语言让 Agent 调用 `generate_video`。需要图生视频时附上一张 JPEG、PNG 或 WebP 首帧（上限 10 MB），图片尺寸须符合所选模型的要求。任务卡显示进度，重启后按原任务 ID 恢复查询；下载中断可在卡片上继续原任务。成功的视频保存到会话产物目录，可在右栏「媒体」播放、另存为。接口格式参见 [OpenAI Videos 文档](https://developers.openai.com/api/reference/resources/videos/methods/create)。
+  在聊天中输入 `/video 海边日出，镜头缓慢向前移动` 直接生成短片，或用自然语言让 Agent 调用 `generate_video`。需要图生视频时附上一张 JPEG、PNG 或 WebP 首帧（上限 10 MB），图片尺寸须符合所选模型的要求。任务卡显示进度，重启后按原任务 ID 恢复查询；下载中断可在卡片上继续原任务。成功的视频保存到会话产物目录，可在右栏「媒体」播放、另存为。若视频是系统播放器解不出的 MPEG-4 Part 2（`mp4v`）编码，内置播放器会经随包分发的 ffmpeg 转码为 H.264 后再播放（转码结果按源文件哈希缓存在缓存目录 `transcode/`），无需另存到其他播放器。接口格式参见 [OpenAI Videos 文档](https://developers.openai.com/api/reference/resources/videos/methods/create)。
 - **右栏按内容出现**：只显示当前有内容的 tab（文件 / 网页 / 媒体 / 差异 / 来源 / 评审），全为空时自动收起。
 
 ---

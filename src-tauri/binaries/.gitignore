@@ -1,0 +1,4 @@
+# ffmpeg sidecar 二进制由 scripts/fetch-ffmpeg.mjs 按需下载，体积大且含 GPL 构建，
+# 不入库。仅保留本 .gitignore 与目录占位。
+*
+!.gitignore

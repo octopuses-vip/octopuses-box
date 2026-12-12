@@ -186,6 +186,7 @@ pub fn run() {
             session_db::video_save_job,
             model_proxy::model_abort,
             model_proxy::model_fetch,
+            model_proxy::model_fetch_base64,
             updater::update_download_and_install,
             updater::update_take_result,
             office::office_render,

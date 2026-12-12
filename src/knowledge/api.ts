@@ -1,5 +1,5 @@
 import { isDesktopRuntime } from "../app/desktop/runtime";
-import { trainingRecord } from "./content";
+import { pretrainingRecord, trainingRecord } from "./content";
 import { knowledgeMarkdownFiles } from "./markdown";
 import type { KnowledgeChunk, KnowledgeHit, KnowledgeRequest, KnowledgeSource, SourceSummary } from "./types";
 
@@ -131,11 +131,12 @@ async function browserRequest(scope: string, action: KnowledgeRequest): Promise<
       }).slice(0, 60);
     }
     case "export": {
+      if (action.format === "pretraining" && !action.sources?.length) throw new Error("没有可导出的资料，请至少勾选一条");
       let skipped = 0;
       const lines = (action.sources ?? sources).flatMap((s) => {
         if (action.format === "documents") return s.kind === "document" ? [JSON.stringify({ id: s.id, title: s.title, text: s.body })] : [];
-        if (s.kind !== "conversation") return [];
-        const record = trainingRecord(s, action.format);
+        if (action.format !== "pretraining" && s.kind !== "conversation") return [];
+        const record = action.format === "pretraining" ? pretrainingRecord(s) : trainingRecord(s, action.format);
         if (!record) { skipped++; return []; }
         return [JSON.stringify(record)];
       });

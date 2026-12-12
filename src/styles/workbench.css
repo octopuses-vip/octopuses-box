@@ -515,6 +515,66 @@
 .tool-card--error .tool-card__meta, .tool-card--error .tool-card__icon {
   color: var(--danger);
 }
+.subagent-card {
+  border-color: var(--border);
+  padding: 8px 10px;
+}
+.subagent-card > .tool-card__head {
+  padding: 0 0 6px;
+  cursor: default;
+}
+.subagent-card__progress {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.subagent-card__activity {
+  color: var(--text-3);
+}
+.subagent-card__warning {
+  color: var(--warning, #b87718);
+}
+.subagent-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 6px;
+  font-size: var(--fs-xs);
+}
+.subagent-card__actions button {
+  color: var(--text-2);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.subagent-card__log > summary,
+.subagent-card__result > summary {
+  margin-top: 8px;
+  cursor: pointer;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.subagent-card__log ul {
+  max-height: 14rem;
+  overflow-y: auto;
+  margin: 6px 0;
+  padding: 0 8px;
+  list-style: none;
+  border-inline-start: 2px solid var(--border);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.subagent-card__log li + li {
+  margin-top: 8px;
+}
+.subagent-card__tool-title {
+  margin-inline-start: 6px;
+}
+.subagent-card__excerpt {
+  white-space: pre-wrap;
+}
 .approval-card, .checkpoint-card {
   background: var(--bg-input);
   border-color: var(--border);

@@ -325,6 +325,76 @@ fn exports_three_training_formats_with_history_and_documents_separately() {
 }
 
 #[test]
+fn pretraining_exports_only_selected_text_and_preserves_existing_files_on_empty_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path();
+    seed(db, "doc", "document", "知识库中的旧版本", "hash");
+    seed(db, "excluded", "document", "未勾选的资料", "hash");
+    let doc_text = format!(
+        "  中文🙂 \"引号\" \\路径\r\n\n{}\n",
+        "正文🙂".repeat(20_000)
+    );
+    let doc = json!({"id":"doc","kind":"document","title":"仅用于勾选的标题","threadId":null,
+        "body":doc_text,"messages":[],"updatedAt":1,"hash":"snapshot"});
+    let chat = json!({"id":"chat","kind":"conversation","title":"会话","threadId":"chat",
+        "body":"不信任的旧索引正文","messages":[
+            {"id":"a","role":"assistant","content":"可独立成文的开场","reasoning":"不可导出的思考"},
+            {"id":"empty","role":"assistant","content":"\u{0085}\u{feff}　"},
+            {"id":"q","role":"user","content":"未回答的问题\n\n[附件：资料.txt]\n附件原文🙂"}],
+        "updatedAt":2,"hash":"snapshot"});
+    let mut blank = doc.clone();
+    blank["id"] = json!("blank");
+    blank["body"] = json!("\u{0085}\u{feff}　\r\n");
+    let mut empty_chat = chat.clone();
+    empty_chat["id"] = json!("empty-chat");
+    empty_chat["messages"] = json!([]);
+    let output = db.join("pretraining.jsonl");
+    let mut action = json!({"op":"export","format":"pretraining","path":output});
+    assert!(dispatch(db, action.clone())
+        .unwrap_err()
+        .contains("至少勾选"));
+    action["sources"] = json!([]);
+    assert!(dispatch(db, action.clone())
+        .unwrap_err()
+        .contains("至少勾选"));
+    assert!(!output.exists());
+
+    action["sources"] = json!([doc, chat, blank, empty_chat]);
+    assert_eq!(
+        dispatch(db, action.clone()).unwrap(),
+        json!({"count":2,"skipped":2})
+    );
+    let content = fs::read_to_string(&output).unwrap();
+    assert!(content.ends_with('\n'));
+    let lines: Vec<Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            json!({"text":doc_text}),
+            json!({"text":"助手：可独立成文的开场\n\n用户：未回答的问题\n\n[附件：资料.txt]\n附件原文🙂"}),
+        ]
+    );
+    assert_eq!(
+        dispatch(db, json!({"op":"get","id":"doc"})).unwrap()["body"],
+        "知识库中的旧版本"
+    );
+
+    action["sources"] = json!([blank, empty_chat]);
+    assert!(dispatch(db, action)
+        .unwrap_err()
+        .contains("没有可导出的有效数据"));
+    assert_eq!(fs::read_to_string(&output).unwrap(), content);
+    assert!(fs::read_dir(db).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with('.')));
+}
+
+#[test]
 fn markdown_exports_every_conversation_into_fresh_directory_without_overwriting() {
     let root = scratch("markdown");
     let destination = root.join("exports");

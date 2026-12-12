@@ -2,10 +2,10 @@ import type { Message, Thread } from "../app/types";
 import { sessionMessages } from "../cache/conversationSnapshot";
 import { knowledgeRequest } from "./api";
 import { conversationSource } from "./content";
-import type { KnowledgeSource, SourceSummary } from "./types";
+import type { ExportKind, KnowledgeSource, SourceSummary } from "./types";
 
 /** 独立读取文档与会话；单条资料损坏不遮蔽其他可导出的来源。 */
-export async function loadExportSources(scope: string, kind: "training" | "markdown" | "documents", snapshot: {
+export async function loadExportSources(scope: string, kind: ExportKind, snapshot: {
   sessionsRestored: boolean;
   sessionsRestoreError: string | null;
   threads: Thread[];

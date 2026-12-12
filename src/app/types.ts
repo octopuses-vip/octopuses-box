@@ -26,6 +26,24 @@ export type ToolKind =
 
 export type ToolStatus = "running" | "success" | "error";
 
+/** 仅用于父卡片预览，不参与工具协议或模型历史。 */
+export type SubagentActivity =
+  | { id: string; kind: "text" | "notice"; excerpt: string }
+  | { id: string; kind: "tool"; title: string; status: ToolStatus; excerpt: string };
+
+/** 委派卡片的执行快照；时间来自实际活动，不把界面计时器当作心跳。 */
+export interface SubagentProgress {
+  threadId: string;
+  startedAt: number;
+  lastActivityAt: number;
+  phase: "queued" | "preparing" | "thinking" | "responding" | "tool" | "approval" | "settling";
+  detail: string;
+  completedTools: number;
+  totalTools: number;
+  /** 最近的记录在前；旧卡片没有该字段。 */
+  activity?: SubagentActivity[];
+}
+
 export interface DiffLine {
   kind: "add" | "del" | "ctx";
   text: string;
@@ -131,6 +149,7 @@ export type StreamItem =
       /** 工具结果的完整内容（`output` 只保留展示所需的一段） */
       result?: string;
       videoJobId?: string;
+      subagent?: SubagentProgress;
       plan?: { step: string; status: "pending" | "in_progress" | "completed" }[];
     }
   | {
