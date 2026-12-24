@@ -57,6 +57,11 @@ pub fn os_name() -> &'static str {
     std::env::consts::OS
 }
 
+/// Windows 的 Docker 沙箱看不到宿主机的 Python 环境，不能承诺运行所选解释器。
+pub fn supports_local_llm() -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

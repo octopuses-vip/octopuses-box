@@ -1,4 +1,5 @@
 import { taskKey, taskState, changeGoal } from "../tasks/store";
+import type { LocalBinding } from "../app/desktop/localLlm";
 
 import { writeCacheFile } from "../app/desktop/cache";
 import { useAppStore } from "../app/state";
@@ -324,6 +325,7 @@ export function runSlot(threadId: string): ThreadRun {
 export type AgentSubmitMode = "run" | "queue" | "steer";
 
 export interface AgentRequest {
+  localBinding?: LocalBinding | null;
   scope?: string | null;
   regenerateFrom?: string;
   id: string;

@@ -11,6 +11,7 @@ import { pruneAutomationAgents } from "../app/desktop/automation";
 import { useRequestLogout } from "../app/logout";
 import { APP_NAME, APP_VERSION } from "../app/meta";
 import { supportsBackgroundAgents, supportsKernelSandbox } from "../app/platform";
+import { LocalLlmLauncher } from "../knowledge/LocalLlmDialog";
 import { useAppStore } from "../app/state";
 import { selectActiveThread } from "../app/storeSelectors";
 import { SCHEME_OPTIONS, THEME_PRESETS } from "../app/theme";
@@ -564,6 +565,7 @@ export function SettingsPage() {
 
         <div className="page__section">
           <div className="page__section-label">默认对话模型</div>
+          <LocalLlmLauncher />
           <Segmented
             ariaLabel="默认对话模型"
             options={modelOptions.map((option) => ({ value: option.id, label: option.label }))}
@@ -575,7 +577,7 @@ export function SettingsPage() {
               ?? (modelConfigStatus === "ready" ? "暂无可用对话模型。" : null)}
           </p>
           <p className="page__desc" style={{ marginTop: 8 }}>
-            模型调用采用 OpenAI 标准接口（Chat Completions），请求路径为{" "}
+            本机 llm 直接运行 Python；其他对话模型使用 OpenAI 标准接口（Chat Completions），请求路径为{" "}
             <span className="mono">POST /chat/completions</span>。请使用兼容该接口的服务，
             基础地址通常以 <span className="mono">/v1</span> 结尾。
           </p>

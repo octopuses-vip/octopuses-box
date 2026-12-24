@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { useAppStore } from "../app/state";
+import { LOCAL_CHAT } from "../app/state/models";
 import { APP_NAME } from "../app/meta";
 import { confirmDelete, confirmOverwrite } from "../app/confirmations";
 import { Icon } from "../components/Icon";
@@ -187,7 +188,7 @@ export function AgentsPage() {
                   <span className="form__label">模型</span>
                   <select className="form__select" value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })}>
                     <option value="">跟随会话当前模型</option>
-                    {modelOptions.map((option) => (
+                    {modelOptions.filter((option) => option.id !== LOCAL_CHAT).map((option) => (
                       <option key={option.id} value={option.id}>{option.label}</option>
                     ))}
                   </select>

@@ -1,4 +1,6 @@
 import { LIVE_BROWSER_TOOL } from "../tools/liveBrowser";
+import { LOCAL_CHAT } from "../app/state/models";
+import { executeLocalChat } from "./localChat";
 import { SELECT_WORKSPACE_TOOL } from "../tasks/workspaces";
 import { memoryContext } from "../memories/store";
 import { taskKey, taskState, taskInstruction } from "../tasks/store";
@@ -133,6 +135,13 @@ export function createAgentExecutor(
       const thread = store.threads.find((item) => item.id === threadId) ?? null;
       if (!thread || !store.sessionsRestored || store.sessionsRestoreError) return { outcome: "aborted", reason: "userInterrupted", message: "会话不可用" };
       const controller = runSlot(threadId).abort!;
+      // 先分流再解析 Agent、网址附件、RAG、工具、摘要和网关；本地失败不能回退远程。
+      const active = runSlot(threadId).active;
+      if (active?.localBinding || store.model === LOCAL_CHAT) {
+        return executeLocalChat({ thread, prompt, attachments, regenerateFrom, signal: controller.signal,
+          binding: active?.localBinding ?? store.localBinding, automation: active?.source === "automation",
+          persistFinish });
+      }
       const historyMessages = regenerateFrom ? prepareRegeneration(store.messages[threadId] ?? [], regenerateFrom).prefix : store.messages[threadId];
       const agent = selectAgentById(store, thread?.agentId ?? null);
       // Agent 指定了可用的对话模型时覆写，否则沿用会话当前连接。

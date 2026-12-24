@@ -103,6 +103,11 @@ export function shortcutHint(key: string): string {
   return isMac() ? `⌘${key}` : `Ctrl+${key}`;
 }
 
+/** 宿主 Python 推理依赖能访问本机解释器的沙箱；不复用 Windows 容器环境。 */
+export function supportsLocalLlm(): boolean {
+  return isMac() || isLinux();
+}
+
 /** 是否支持 macOS 内核级写隔离沙箱（开发者 Jan）；Seatbelt / `sandbox-exec` */
 export function supportsKernelSandbox(): boolean {
   return isMac() || isLinux() || isWindows();

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../app/state";
+import { LOCAL_CHAT } from "../app/state/models";
 import { Icon } from "../components/Icon";
 import { useAgentRun, threadRuns } from "../hooks/useAgentRun";
 import { draftKey, useConversationDrafts } from "../model/conversationDrafts";
@@ -32,7 +33,8 @@ export function TaskPanel() {
   const resume = async (request: DurableRequest) => {
     setRecovering(request.id); setError("");
     try {
-      const outcome = await run(id, `恢复中断的任务。先检查当前文件、终端和已完成步骤，避免重复执行已生效的操作，再完成剩余工作。原任务：\n${request.prompt}`, request.attachments);
+      if (request.offline && useAppStore.getState().model !== LOCAL_CHAT) throw new Error("请先切回本机 llm，再恢复本地提问。");
+      const outcome = await run(id, request.offline ? request.prompt : `恢复中断的任务。先检查当前文件、终端和已完成步骤，避免重复执行已生效的操作，再完成剩余工作。原任务：\n${request.prompt}`, request.attachments);
       if (outcome !== "success") throw new Error("恢复尚未完成，原任务和附件已保留，可处理问题后重试。");
       await journalUpdate(scope, request.id, { status: "recovered" }); setPending((items) => items.filter((r) => r.id !== request.id));
     } catch (e) { setError(String(e)); } finally { setRecovering(null); }

@@ -4,10 +4,12 @@ import { LOCAL_MODELS_FILE, parseLocalModels } from "../../../model/localModels"
 import { readCacheFile } from "../../desktop/cache";
 import { fetchRemoteModels, parseApiError, NETWORK_ERROR_CODE } from "../../desktop/server";
 import { selectChatModelConnectionByCode } from "../../storeSelectors";
-import { applyLoadedModels } from "../models";
+import { applyLoadedModels, LOCAL_CHAT } from "../models";
 
 export const createModelsSlice: StoreSlice<
   | "model"
+  | "localBinding"
+  | "bindLocalModel"
   | "modelOptions"
   | "remoteModels"
   | "modelConfig"
@@ -25,6 +27,12 @@ export const createModelsSlice: StoreSlice<
   | "setImageInputEnabled"
 > = (set, get) => ({
   model: "",
+  localBinding: null,
+  bindLocalModel: (localBinding) => set((state) => ({
+    localBinding,
+    ...applyLoadedModels(state.remoteModels, localBinding ? LOCAL_CHAT : state.model, state.imageInputEnabled, { ...state, localBinding }),
+    ...(localBinding && state.modelSource === "local" && !state.remoteModels.length ? { modelConfigStatus: "ready" as const, modelConfigError: null } : {}),
+  })),
 
   imageModelCode: "",
   /** 专用出图模型沿用已授权连接，选择后同步更新可用的对话模型列表。 */
@@ -82,7 +90,14 @@ export const createModelsSlice: StoreSlice<
       set({ modelConfigStatus: "loading", modelConfigError: null });
       try {
         const raw = await readCacheFile(cachePath, LOCAL_MODELS_FILE);
+        if (get().modelSource !== "local" || get().cachePath !== cachePath) return;
         if (raw === null) {
+          const current = get();
+          if (current.localBinding) {
+            set({ ...applyLoadedModels([], LOCAL_CHAT, current.imageInputEnabled, current),
+              modelConfigStatus: "ready", modelConfigError: null });
+            return;
+          }
           set({
             modelConfigStatus: "error",
             modelConfigError: `缓存目录下没有 ${LOCAL_MODELS_FILE}，请在设置页「本地模型配置」里保存一份。`,
@@ -158,6 +173,7 @@ export const createModelsSlice: StoreSlice<
          */
   setModel: (model) =>
     set((state) => {
+      if (model === LOCAL_CHAT) return state.localBinding ? { model, modelConfig: null } : state;
       const modelConfig = selectChatModelConnectionByCode(state, model);
       return modelConfig ? { model, modelConfig } : state;
     }),

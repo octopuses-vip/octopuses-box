@@ -58,20 +58,27 @@ pub fn wrap_shell_command(
     workspace: &Path,
     options: SandboxOptions,
 ) -> Option<(String, Vec<String>)> {
+    wrap_program(&["/bin/sh".into(), "-lc".into(), command.into()], workspace, options)
+}
+
+/// 让固定的本地程序和通用命令共用隔离策略；直接传递参数，不把路径或输入拼进 shell。
+pub(crate) fn wrap_program(
+    argv: &[String],
+    workspace: &Path,
+    options: SandboxOptions,
+) -> Option<(String, Vec<String>)> {
     if !options.enabled || !is_available() {
         return None;
     }
-    if !cfg!(target_os = "macos") { return crate::sandbox_cross::wrap(command, workspace, options.allow_network); }
-    Some((
-        SANDBOX_EXEC.to_string(),
-        vec![
-            "-p".to_string(),
-            seatbelt_profile(workspace, options.allow_network),
-            "/bin/sh".to_string(),
-            "-lc".to_string(),
-            command.to_string(),
-        ],
-    ))
+    if !cfg!(target_os = "macos") {
+        return crate::sandbox_cross::wrap(argv, workspace, options.allow_network);
+    }
+    let mut args = vec![
+        "-p".to_string(),
+        seatbelt_profile(workspace, options.allow_network),
+    ];
+    args.extend_from_slice(argv);
+    Some((SANDBOX_EXEC.to_string(), args))
 }
 
 /// 生成 Seatbelt profile 文本：默认放行 + 收回写权限 + 按需放开白名单。

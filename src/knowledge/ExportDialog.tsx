@@ -211,7 +211,7 @@ export function ExportDialog({ scope, kind = "training", onClose }: { scope: str
         <label className="knowledge-field">评审模型<select className="form__select" value={model} disabled={busy} onChange={(e) => { setModel(e.target.value); invalidate(); }}><option value="">选择模型</option>{snapshot.remoteModels.map((m) => <option key={m.code} value={m.code}>{m.name || m.code}</option>)}</select></label>
         {!snapshot.remoteModels.length ? <p className="page__desc">暂无可用模型，请先在设置的模型配置中添加模型，再打开导出窗口。</p> : null}
         <p className="page__desc">长会话和文档会自动分批评审，不截断正文。单轮过长时继续分段；任一片段被剔除时整轮问答（文档则整篇）一并移除。批次数较多时耗时和费用会增加，可随时取消。</p>
-        <p className="page__desc">点击“开始评审”会将勾选资料发送到所选模型服务{connection?.url ? `（${serviceOrigin(connection.url)}）` : ""}，可能产生费用。清洗仅移除消息或将敏感原文替换为 [已脱敏]，不会补写答案。模型无法保证事实正确，请检查结果。</p>
+        <p className="page__desc">启动评审会将勾选资料发送到所选模型服务{connection?.url ? `（${serviceOrigin(connection.url)}）` : ""}，可能产生费用。{kind === "training" ? "清洗后，每条问答都会连同对应正文再发给评审模型，补全上下文与必要步骤，剔除依据不足的样本。每条增加一次请求。" : "清洗仅移除消息或将敏感原文替换为 [已脱敏]，不会补写答案。"}模型无法保证事实正确，请检查结果。</p>
         {kind === "training" ? <><label className="knowledge-review-toggle"><input type="checkbox" checked={expand} disabled={busy || !review} onChange={(e) => { setExpand(e.target.checked); invalidate(); }} />评审后扩展训练数据（枚举、拆分问题并生成更多可回答问答）</label>
         <p className="page__desc">扩展内容只依据清洗后的资料生成；模型会按内容价值决定数量，也可能不生成。扩展结果会作为独立问答一起导出，并增加模型调用次数。</p></> : null}
       </div> : null}

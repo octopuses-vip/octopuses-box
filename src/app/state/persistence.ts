@@ -1,6 +1,8 @@
 /** 状态辅助层：persistence。不依赖 Store 实例，调用方显式传入上下文。 */
 import { normalizeKnowledgeFileMb } from "../../knowledge/importLimits";
 import { type AppStore } from "../storeTypes";
+import { LOCAL_CHAT, applyLoadedModels } from "./models";
+import type { LocalBinding } from "../desktop/localLlm";
 import {
   normalizeRunLimit,
   DEFAULT_MAX_TOOL_ROUNDS,
@@ -15,6 +17,21 @@ import {
 
 /** 持久化结构版本号：5 补齐独立的图片生成模型配置。 */
 export const STORE_PERSIST_VERSION = 5;
+
+/** 本机权重只记路径、文件指纹和生成上限。恢复选择不代表批准执行。 */
+export function restorePreferences(raw: unknown, current: AppStore): AppStore {
+  const { offlineChat, ...saved } = (raw ?? {}) as ReturnType<typeof selectPersistedState>;
+  const state = { ...current, ...saved };
+  const b: LocalBinding | undefined = offlineChat?.binding;
+  if (!b || typeof b.root !== "string" || typeof b.python !== "string" || typeof b.model?.path !== "string"
+    || typeof b.model.stamp !== "string" || !Number.isSafeInteger(b.model.modifiedMs)
+    || !Number.isInteger(b.maxNewTokens) || b.maxNewTokens < 1 || b.maxNewTokens > 128) return state;
+  const localBinding: LocalBinding = { root: b.root, python: b.python, maxNewTokens: b.maxNewTokens,
+    model: { path: b.model.path, stamp: b.model.stamp, modifiedMs: b.model.modifiedMs } };
+  const restored = applyLoadedModels([], LOCAL_CHAT, state.imageInputEnabled, { ...state, localBinding });
+  // 仍选服务模型时等待授权列表，不在此处虚构 HTTP 连接。
+  return { ...state, ...restored, localBinding, model: offlineChat?.active ? LOCAL_CHAT : "" };
+}
 
 /**
  * 从完整 store 里挑出需要落盘的字段（开发者 Jan）。
@@ -54,6 +71,7 @@ export function selectPersistedState(state: AppStore) {
     imageInputEnabled: state.imageInputEnabled,
     imageModelCode: state.imageModelCode,
     videoModelCode: state.videoModelCode,
+    offlineChat: state.localBinding ? { binding: state.localBinding, active: state.model === LOCAL_CHAT } : undefined,
     audioModelCode: state.audioModelCode,
     // 模型调用转储开关同样是设备级偏好：重启后保持用户的选择
     modelTraceEnabled: state.modelTraceEnabled,

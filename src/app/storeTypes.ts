@@ -1,4 +1,5 @@
 /** Store 对外类型契约（开发者 Jan）。 */
+import type { LocalBinding } from "./desktop/localLlm";
 import type {
   AgentItem,
   ArtifactInfo,
@@ -345,6 +346,8 @@ export interface AppStore {
   rightPanelMaximized: boolean;
   rightTab: RightTab;
   model: string;
+  localBinding: LocalBinding | null;
+  bindLocalModel: (binding: LocalBinding | null) => void;
   /** 从授权模型中派生的对话模型选项。 */
   modelOptions: ModelOption[];
   /** 后台下发的授权模型原始列表（含 baseUrl / apiKey），仅保存在内存，每次登录重新获取 */

@@ -1,6 +1,6 @@
 import { readCacheOptional, writeCacheAtomic } from "../app/desktop/cache";
 import type { MessageAttachment } from "../app/types";
-export interface DurableRequest { id: string; threadId: string; prompt: string; attachments: MessageAttachment[]; createdAt: number; status: "queued" | "running" | "success" | "failed" | "aborted" | "recovered" }
+export interface DurableRequest { offline?: boolean; id: string; threadId: string; prompt: string; attachments: MessageAttachment[]; createdAt: number; status: "queued" | "running" | "success" | "failed" | "aborted" | "recovered" }
 const queues = new Map<string, Promise<unknown>>();
 const FILE = "tasks/run-journal.json";
 /** Read accepted requests without treating corruption as an empty journal. */

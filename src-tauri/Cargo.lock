@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "octopuses"
-version = "0.47.82"
+version = "0.47.108"
 dependencies = [
  "encoding_rs",
  "futures",

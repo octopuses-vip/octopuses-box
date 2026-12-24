@@ -5,6 +5,7 @@ import { readContextPath } from "../app/desktop/files";
 import { useAppStore } from "../app/state";
 import { readKnowledgeDocument } from "./importDocument";
 import { ExportDialog } from "./ExportDialog";
+import { LocalLlmLauncher } from "./LocalLlmDialog";
 import { knowledgeRequest } from "./api";
 import { useKnowledgeModel } from "./model";
 import { knowledgeError, useKnowledgeStore } from "./store";
@@ -81,6 +82,7 @@ export function KnowledgeLibrary({ showDocuments = true }: { showDocuments?: boo
         <button type="button" className="btn btn--sm" disabled={!scope || !!busy} onClick={() => void choose()}>上传文档</button>
         <button type="button" className="btn btn--ghost btn--sm" disabled={!scope || !current || !!busy || state.syncing} onClick={() => setExporting("training")}>导出训练数据</button>
         <button type="button" className="btn btn--ghost btn--sm" disabled={!scope || !current || !!busy || state.syncing} onClick={() => setExporting("pretraining")}>生成预训练数据</button>
+        <LocalLlmLauncher trainingEntry disabled={!scope || !current || !!busy || state.syncing} />
         <button type="button" className="btn btn--ghost btn--sm" title="勾选会话，分别导出为 Markdown" disabled={!scope || !current || !state.stats.conversations || !!busy || state.syncing} onClick={() => setExporting("markdown")}>导出知识文档</button>
         <button type="button" className="btn btn--ghost btn--sm" disabled={!scope || !documents.length || !!busy} onClick={() => setExporting("documents")}>导出原始资料</button>
         {enabled ? <button type="button" className="btn btn--ghost btn--sm" onClick={() => useKnowledgeStore.setState((s) => ({ paused: !s.paused, retry: s.retry + 1 }))}>{state.paused ? "继续建立索引" : "暂停索引"}</button> : null}

@@ -4,6 +4,9 @@ import { useWorkflowUI } from "../../workflows/store";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAppStore } from "../../app/state";
+import { LOCAL_CHAT } from "../../app/state/models";
+import { localInputLimit } from "../../app/desktop/localLlm";
+import { selectActiveContextEntries } from "../../app/storeSelectors";
 import { shortcutHint } from "../../app/platform";
 import { subscribeDropSink, restoreFiles } from "../../app/fileDrop";
 import { pickFiles } from "../../app/desktop/system";
@@ -120,6 +123,10 @@ export function Composer({
   const newChat = useAppStore((state) => state.newChat);
   const setView = useAppStore((state) => state.setView);
   const model = useAppStore((state) => state.model);
+  const offline = model === LOCAL_CHAT;
+  const binding = useAppStore((state) => state.localBinding);
+  const hasContext = useAppStore((state) => selectActiveContextEntries(state).length > 0);
+  const limit = localInputLimit("question", binding?.maxNewTokens ?? 0);
   const modelOptions = useAppStore((state) => state.modelOptions);
   const skills = useAppStore((state) => state.skills);
   const disabledSkillIds = useAppStore((state) => state.disabledSkillIds);
@@ -205,7 +212,7 @@ export function Composer({
    */
   const handleDrop = () => setDragging(false);
 
-  const slashQuery = prompt.startsWith("/") && !prompt.includes(" ") ? prompt.slice(1) : null;
+  const slashQuery = !offline && prompt.startsWith("/") && !prompt.includes(" ") ? prompt.slice(1) : null;
   const slashMatches = useMemo(
     () =>
       slashQuery === null
@@ -239,7 +246,10 @@ export function Composer({
     node.setSelectionRange(end, end);
   }, [focusSignal]);
 
-  const canSend = prompt.trim().length > 0 || attachments.length > 0;
+  const length = offline ? Array.from(prompt.trim()).length : 0;
+  const canSend = offline
+    ? length > 0 && length <= limit && !hasContext && !attachments.length
+    : prompt.trim().length > 0 || attachments.length > 0;
 
   /**
    * 发送当前输入（开发者 Jan）。
@@ -286,6 +296,12 @@ export function Composer({
       await draft.ready();
       if (!mountedRef.current) return;
       const outgoing = draft.getSnapshot().attachments;
+      const current = useAppStore.getState();
+      if ((current.model === LOCAL_CHAT) !== offline || (offline && current.localBinding !== binding)) {
+        current.showNotice("模型已切换，请确认后重新发送。");
+        return;
+      }
+      if (offline && (!value || outgoing.length || selectActiveContextEntries(current).length || length > limit)) return;
       onSubmit(value, outgoing, resolved ?? "run");
       draft.sent(outgoing);
     } finally {
@@ -458,10 +474,15 @@ export function Composer({
               ))}
             </div>
           ) : null}
-          {videoAvailable && !supportsImages && attachments.some((a) => a.kind === "image") && (
+          {offline && <div className="attach-notice" role="status">
+            {hasContext || attachments.length ? "本机单轮问答仅支持纯文本，请移除附件和附加上下文。" :
+              length > limit ? `已输入 ${length} 字符，最多 ${limit}。请缩短问题或降低生成上限后重新绑定。` :
+              `本机单轮 · 只发送本轮文字，不使用历史、检索或工具 · ${length}/${limit} 字符`}
+          </div>}
+          {!offline && videoAvailable && !supportsImages && attachments.some((a) => a.kind === "image") && (
             <div className="attach-notice">图片可用作视频首帧。当前聊天模型仅读取附件名称。</div>
           )}
-          {attachments.some((a) => a.kind === "audio") && (
+          {!offline && attachments.some((a) => a.kind === "audio") && (
             <div className="attach-notice">音视频保留为原文件。需要转写时，请输入“转成文字”。</div>
           )}
           {notice ? (
@@ -504,7 +525,7 @@ export function Composer({
             rows={1}
             readOnly={submitting}
             aria-label="消息内容"
-            placeholder="输入消息，按 / 查看命令"
+            placeholder={offline ? "向本机模型提一个短问题" : "输入消息，按 / 查看命令"}
             onChange={(event) => onPromptChange(event.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
@@ -516,10 +537,10 @@ export function Composer({
             <div className="composer__row-group composer__row-group--pickers" ref={pickersRef}>
               <div className="composer__model-group">
                 <ModelPicker />
-                <ModePicker />
-                {pickerLayout !== "compact" && <EffortSlider />}
+                {!offline && <ModePicker />}
+                {!offline && pickerLayout !== "compact" && <EffortSlider />}
               </div>
-              {pickerLayout !== "full" ? (
+              {offline ? null : pickerLayout !== "full" ? (
                 <ComposerMorePicker includeEffort={pickerLayout === "compact"} />
               ) : (
                 <>
@@ -543,10 +564,10 @@ export function Composer({
               <PermissionPicker />
             </div>
             <div className="composer__row-group composer__row-group--end">
-              <ContextChip onAddAttachments={() => {
+              {(!offline || hasContext) && <ContextChip onAddAttachments={() => {
                 if (!isDesktopRuntime()) { fileInputRef.current?.click(); return; }
                 addFiles(pickFiles({ title: "选择附件" }).then((paths) => restoreFiles(paths.map((path) => ({ path, name: path.split(/[\\/]/).pop() ?? path, file: null })))));
-              }} />
+              }} />}
               {/* 发送按钮在运行期间也留着（开发者 Jan）：原先它被「立即转向 / 排队」两枚按钮替换掉，
                   现在这两枚撤了、改由弹框二选一，若仍把发送按钮藏起来，鼠标用户就没有任何发送入口了 */}
               <button
