@@ -1,11 +1,12 @@
 import { memo } from "react";
 import type { ExecutionDetails } from "../../app/types";
 import { VIDEO_TOOL_NAME } from "../../video/protocol";
+import { stopReasonLabels } from "../../tasks/stopReasons";
 
 const statuses = { running: "执行中", success: "成功", error: "失败", skipped: "跳过", failed: "失败", aborted: "已中断" };
 const reasons: Record<string, string> = {
-  disabled: "已禁用", not_reached: "未到达", ask_user_priority: "优先追问", completed: "正常完成",
-  maxRounds: "轮数上限", timeBudget: "时长上限", tokenBudget: "token 上限", userInterrupted: "用户中断", error: "运行出错",
+  ...stopReasonLabels,
+  disabled: "已禁用", not_reached: "未到达", ask_user_priority: "优先追问",
   video_saved: "视频已保存",
 };
 

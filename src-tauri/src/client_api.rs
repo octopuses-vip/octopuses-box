@@ -211,6 +211,12 @@ pub struct RemoteModel {
     /// Optional capability for the file transcription endpoint.
     #[serde(default, alias = "supports_audio_transcription")]
     pub supports_audio_transcription: Option<bool>,
+    /// 模型总上下文窗口（token）；后台未下发时为 None
+    #[serde(default, alias = "context_window_tokens")]
+    pub context_window_tokens: Option<u32>,
+    /// 模型最大输入 token；后台未下发时为 None
+    #[serde(default, alias = "max_input_tokens")]
+    pub max_input_tokens: Option<u32>,
 }
 
 /// 登录请求体，字段名与服务端约定一致
@@ -358,9 +364,28 @@ async fn request<T: DeserializeOwned>(
         builder = builder.json(&body);
     }
 
-    let response = builder.send().await.map_err(|error| ApiError {
-        code: CODE_NETWORK_ERROR,
-        message: format!("无法连接服务端 {url}：{error}"),
+    let response = builder.send().await.map_err(|error| {
+        // reqwest 顶层只显示请求失败；从错误链提取系统原因，不回显查询参数或请求正文。
+        let mut cause = std::error::Error::source(&error);
+        let mut reason = if error.is_timeout() { "请求超时" } else { "请求发送失败" }.to_owned();
+        while let Some(inner) = cause {
+            if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+                if io.raw_os_error().is_some() {
+                    reason = io.to_string();
+                    break;
+                }
+            }
+            cause = inner.source();
+        }
+        let hint = if cfg!(target_os = "macos") && error.is_connect() && should_bypass_proxy(&url) {
+            "。请检查局域网连接、服务端端口及系统设置 → 隐私与安全性 → 本地网络中的 octopuses 开关。"
+        } else {
+            ""
+        };
+        ApiError {
+            code: CODE_NETWORK_ERROR,
+            message: format!("无法连接服务端 {url}：{reason}{hint}"),
+        }
     })?;
     let status = response.status().as_u16();
     let text = response.text().await.map_err(|error| ApiError {

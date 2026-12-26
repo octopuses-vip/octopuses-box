@@ -24,14 +24,19 @@ export function filterTaskTools(key: string, tools: ChatTool[]): ChatTool[] {
 
 /** Apply model plan or goal updates and return validation failures as tool results. */
 export function runTaskTool(key: string, name: string, raw: string): string {
+  return executeTaskTool(key, name, raw).output;
+}
+
+/** 任务状态与展示文案分离，供执行器记录实际结果。Jan 2026-12-26 */
+export function executeTaskTool(key: string, name: string, raw: string) {
   const unavailable = taskToolUnavailableReason(key, name);
-  if (unavailable) return unavailable;
+  if (unavailable) return { ok: false, output: unavailable };
   try {
     const args = JSON.parse(raw);
     if (name === "update_plan") updatePlan(key, args.plan);
     else if (name === "finish_goal") changeGoal(key, "complete", typeof args.evidence === "string" ? args.evidence : "");
     else throw new Error("未知任务工具");
-    return "已更新任务状态";
+    return { ok: true, output: "已更新任务状态" };
   }
-  catch (error) { return `任务状态更新失败：${String(error)}`; }
+  catch (error) { return { ok: false, output: `任务状态更新失败：${String(error)}` }; }
 }

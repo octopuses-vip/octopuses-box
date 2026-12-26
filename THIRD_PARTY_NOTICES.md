@@ -8,6 +8,10 @@ octopuses 使用了若干第三方开源组件、模型与数据资产。本文�
 
 ---
 
+## 训练环境安装器
+
+macOS 和 Linux x86_64 原生构建包含 conda-forge 分发的 micromamba 2.10.0（BSD-3-Clause AND MIT AND OpenSSL），仅用于安装训练依赖。完整许可与静态依赖声明随包放在 `runtime/micromamba-licenses/`。
+
 ## 前端运行时依赖
 
 | 组件 | 版本 | 许可证 | 项目 |

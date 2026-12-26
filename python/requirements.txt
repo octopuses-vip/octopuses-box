@@ -1,0 +1,6 @@
+# Intel Mac 请先通过 conda-forge 安装 CPU 版 pytorch，再安装本清单。
+torch>=2.4
+numpy>=1.26,<2
+jinja2>=3.1
+transformers==5.3.0
+safetensors>=0.4.3

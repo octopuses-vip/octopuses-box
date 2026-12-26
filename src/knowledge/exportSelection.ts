@@ -1,10 +1,10 @@
-import type { KnowledgeSource } from "./types";
+import type { KnowledgeSource, SourceSummary } from "./types";
 
 /** 函数级说明（开发者 Jan）：执行 groupExportSources 的单一职责，并返回可供调用方继续处理的结果。 */
-export function groupExportSources(sources: KnowledgeSource[], threads: { id: string; projectId: string }[], projects: { id: string; name: string }[], showDocuments = false) {
+export function groupExportSources<T extends SourceSummary>(sources: T[], threads: { id: string; projectId: string }[], projects: { id: string; name: string }[], showDocuments = false) {
   const threadProjects = new Map(threads.map((t) => [t.id, t.projectId]));
   const projectMap = new Map(projects.map((p) => [p.id, p]));
-  const groups = new Map<string, { title: string; sources: KnowledgeSource[] }>();
+  const groups = new Map<string, { title: string; sources: T[] }>();
   if (showDocuments) groups.set("documents", { title: "上传的文档", sources: [] });
   for (const source of sources) {
     const project = projectMap.get(threadProjects.get(source.threadId ?? "") ?? "");

@@ -22,7 +22,7 @@ export interface ToolCall {
   function: {
     /** 工具名 */
     name: string;
-    /** 参数 JSON 字符串（模型生成，可能不完整，由执行方解析） */
+    /** 参数 JSON 字符串；流式返回前校验为对象，具体参数约束由执行方检查 */
     arguments: string;
   };
 }
@@ -93,65 +93,53 @@ export type ModelTraceEvent =
   | { kind: "done"; reason?: string; completed?: boolean }
   | { kind: "error"; message: string; reason?: string };
 
-/** 只诊断协议标记，传输 EOF 不等于模型完成。 */
+type StreamFailureReason =
+  | "incompleteStream" | "outputLimit" | "streamError" | "emptyResponse"
+  | "invalidResponse" | "contentFilter" | "streamTimeout" | "contextLimit";
+
+/** 流协议失败与 HTTP 状态、用户取消分开，调用方不必从文案猜测能否重试。 */
+export class StreamResponseError extends Error {
+  readonly reason: StreamFailureReason;
+  readonly retryable: boolean;
+
+  constructor(reason: StreamFailureReason, message: string,
+    retryable = !["invalidResponse", "contentFilter", "contextLimit"].includes(reason),
+    readonly code?: string, readonly status?: number) {
+    super(message);
+    this.name = "StreamResponseError";
+    this.reason = reason;
+    this.retryable = retryable;
+  }
+}
+
+function traceStreamError(trace: ModelTraceSink | undefined, error: unknown, reason?: string) {
+  trace?.({
+    kind: "error", message: describeTraceError(error),
+    reason: reason ?? (error instanceof StreamResponseError ? error.reason : "transport_error"),
+  });
+}
+
+/** 单独诊断分片时也走实际请求的校验逻辑，但只报告失败，不向诊断调用方抛出。 */
 export function createStreamTrace(trace?: ModelTraceSink) {
-  let buffer = "";
-  let protocolDone = false;
-  let finishReason = false;
+  const reader = createSseReader({ trace });
   let terminal = false;
-/** 函数级说明（开发者 Jan）：执行 line 的单一职责，并返回可供调用方继续处理的结果。 */
-  const line = (text: string) => {
-    if (!text.trim().startsWith("data:")) return;
-    const data = text.trim().slice(5).trim();
-    if (data === "[DONE]") {
-      protocolDone = true;
-      trace?.({ kind: "event", name: "protocol_done" });
-    } else {
-      try {
-        const payload = JSON.parse(data) as { choices?: { finish_reason?: unknown }[] };
-        for (const choice of payload.choices ?? []) {
-          if (choice.finish_reason != null) {
-            finishReason = true;
-            trace?.({ kind: "event", name: "finish_reason", data: choice.finish_reason });
-          }
-        }
-      } catch {
-        if (data) trace?.({ kind: "event", name: "invalid_sse_json" });
-      }
-    }
+  const fail = (error: unknown, reason?: string) => {
+    if (terminal) return;
+    terminal = true;
+    traceStreamError(trace, error, reason);
   };
   return {
     chunk(text: string) {
       if (terminal) return;
-      trace?.({ kind: "chunk", text });
-      buffer += text;
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const text of lines) line(text);
+      try { reader.push(text); } catch (error) { fail(error); }
     },
     end() {
       if (terminal) return;
-      line(buffer);
-      buffer = "";
-      trace?.({ kind: "event", name: "transport_eof", data: { protocolDone, finishReason } });
       terminal = true;
-      trace?.({ kind: "done", reason: protocolDone ? "protocol_done" : finishReason ? "finish_reason" : "eof_without_completion", completed: protocolDone || finishReason });
+      try { reader.close(); } catch (error) { traceStreamError(trace, error); }
     },
-    cancel(error: unknown) {
-      if (terminal) return;
-      if (protocolDone) {
-        terminal = true;
-        trace?.({ kind: "done", reason: "protocol_done", completed: true });
-      } else {
-        terminal = true;
-        trace?.({ kind: "error", message: describeTraceError(error), reason: "consumer_cancelled" });
-      }
-    },
-    error(error: unknown, reason = "transport_error") {
-      if (terminal) return;
-      terminal = true;
-      trace?.({ kind: "error", message: describeTraceError(error), reason });
-    },
+    cancel(error: unknown) { fail(error, "consumer_cancelled"); },
+    error: fail,
   };
 }
 
@@ -170,8 +158,12 @@ export interface StreamChatOptions {
   messages: ChatMessage[];
   /** 思考强度；不传时不带该参数，由服务使用默认档位 */
   reasoningEffort?: ReasoningEffort;
+  /** 本轮输出 token 上限；未设置时由模型服务决定。 */
+  maxTokens?: number;
   /** 可调用的工具；为空时请求不带 tools，与开启工具前行为一致 */
   tools?: ChatTool[];
+  /** 只在本机代理中暂存，绝不进入上游 payload 或转储。 */
+  reloadTicket?: string;
   /** 中断信号，用于 Composer 的停止按钮 */
   signal?: AbortSignal;
   /** 每收到一段增量回调一次 */
@@ -204,11 +196,11 @@ export interface UsageInfo {
   totalTokens: number;
 }
 
-/** 权重未定时的工具调用归属下标 */
+/** 一次工具调用跨分片的累积状态 */
 interface ToolCallAccumulator {
   index: number;
-  id: string | null;
-  name: string | null;
+  id?: string;
+  name?: string;
   arguments: string;
 }
 
@@ -227,35 +219,51 @@ function chatEndpoint(base: string): string {
 export class HttpError extends Error {
   /** 响应状态码 */
   readonly status: number;
-  /** @param status 响应状态码 @param text 原始响应体（用于拼出可读消息） */
+  readonly body: string;
+  readonly code: string;
+  readonly contextLimit: boolean;
+  readonly retryable: boolean;
+  /** 解析错误通道后再截取展示文本，避免网关包装吞掉上游错误码。 */
   constructor(status: number, text: string) {
-    super(formatHttpError(status, text));
+    const info = modelErrorInfo(text, status);
+    super(`${status} ${(info.message || info.code || text).slice(0, 200)}`);
     this.name = "HttpError";
     this.status = status;
+    this.body = text.slice(0, ERROR_TEXT_LIMIT);
+    this.code = info.code;
+    this.contextLimit = info.limit === "context";
+    this.retryable = !info.limit && (status === 0 || status === 408 || status === 429 || status >= 500);
   }
 }
 
-function formatHttpError(status: number, text: string): string {
-  try {
-    const payload = JSON.parse(text) as {
-      error?: { message?: string };
-      message?: string;
-    };
-    const message = payload.error?.message ?? payload.message;
-    if (message) return `${status} ${message}`;
-  } catch {
-    // 非 JSON 响应（如网关返回的 HTML），回落到原始文本
-  }
-  return `${status} ${text.slice(0, 200)}`;
-}
+const ERROR_TEXT_LIMIT = 8192;
 
-/** 一行 SSE 解析出的增量：正文/思维链文本 + 工具调用分片 + 用量 */
-interface ParsedLine {
-  reasoning: string;
-  content: string;
-  toolCalls: ToolCallAccumulator[];
-  /** 该行携带的用量；没有则为 null */
-  usage: UsageInfo | null;
+/** 只沿 error 包装提取有限的错误字段，不扫描请求回显、正常回答或工具结果。 */
+function modelErrorInfo(payload: unknown, httpStatus?: number) {
+  const codes: string[] = [];
+  const messages: string[] = [];
+  const statuses: number[] = [];
+  if (httpStatus) statuses.push(httpStatus);
+  let value = payload;
+  for (let depth = 0; depth < 5 && value != null; depth++) {
+    if (typeof value === "string" && value.trimStart().startsWith("{")) {
+      try { value = JSON.parse(value); } catch { /* 非 JSON 网关文本 */ }
+    }
+    if (typeof value === "string") messages.unshift(value.slice(0, ERROR_TEXT_LIMIT));
+    if (!isRecord(value)) break;
+    for (const item of [value.status, value.status_code, value.statusCode, value.code]) {
+      if ((typeof item === "string" || typeof item === "number") && /^[45]\d\d$/.test(String(item))) statuses.push(Number(item));
+    }
+    for (const item of [value.code, value.type]) {
+      if (typeof item === "string" || typeof item === "number") codes.push(String(item).slice(0, 128));
+    }
+    if (typeof value.message === "string" && value.message.trim()) messages.unshift(value.message.slice(0, ERROR_TEXT_LIMIT));
+    value = value.error;
+  }
+  const code = codes.join(" ");
+  const detail = [code, ...messages].join(" ");
+  const status = statuses.find((s) => s === 401 || s === 403) ?? statuses.find((s) => s === 429 || s === 408) ?? statuses[0];
+  return { code, status, detail, message: messages[0], limit: classifyInputLimit(detail, status) };
 }
 
 /** 解析服务端回传的 usage 对象；字段缺失或非数字时返回 null */
@@ -281,115 +289,242 @@ function parseUsage(value: unknown): UsageInfo | null {
   };
 }
 
-/** 解析一行 SSE：返回增量；心跳行、`[DONE]` 与不可解析的行返回 null */
-function parseLine(line: string): ParsedLine | null {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("data:")) return null;
-  const payload = trimmed.slice(5).trim();
-  if (payload.length === 0 || payload === "[DONE]") return null;
-
-  let chunk: {
-    choices?: {
-      delta?: {
-        reasoning?: string | null;
-        content?: string | null;
-        tool_calls?: {
-          index?: number;
-          id?: string | null;
-          function?: { name?: string | null; arguments?: string | null };
-        }[];
-      };
-    }[];
-    usage?: unknown;
-  };
-  try {
-    chunk = JSON.parse(payload) as typeof chunk;
-  } catch {
-    return null; // 半包或网关补充的非法行，跳过即可
-  }
-
-  // 用量分片没有 choices（choices 为空数组），因此要在取 delta 之前先读 usage
-  const usage = parseUsage(chunk.usage);
-  const delta = chunk.choices?.[0]?.delta;
-  if (!delta) return usage ? { reasoning: "", content: "", toolCalls: [], usage } : null;
-
-  // 工具调用分片：id/name 只在首片出现，arguments 逐片拼接，按 index 归并
-  const toolCalls: ToolCallAccumulator[] = [];
-  for (const call of delta.tool_calls ?? []) {
-    toolCalls.push({
-      index: call.index ?? 0,
-      id: call.id ?? null,
-      name: call.function?.name ?? null,
-      arguments: call.function?.arguments ?? "",
-    });
-  }
-
-  return {
-    reasoning: delta.reasoning ?? "",
-    content: delta.content ?? "",
-    toolCalls,
-    usage,
-  };
+/** 明确的输入超限：只认错误通道（状态码 + code/type/文案语义），不扫描用户内容。 */
+export function isContextOverflow(error: unknown): boolean {
+  if (error instanceof HttpError) return error.contextLimit;
+  if (!(error instanceof StreamResponseError)) return false;
+  // 兼容调用方直接构造的旧式流错误；已解析的错误不再从截断文案反推。
+  return error.reason === "contextLimit" || (error.reason === "streamError" && error.code === undefined &&
+    classifyInputLimit(error.message, error.status) === "context");
 }
 
-/** SSE 文本消费器：分片随时喂进来，解析状态在内部累积 */
-interface SseReader {
-  /** 喂入一段原始文本（可能只是半行，也可能是半包） */
-  push: (text: string) => void;
-  /** 流结束：补解析最后一段没有换行结尾的分片 */
-  close: () => void;
+/** 优先排除认证、限流、内容安全与输出限制；通用超限词不能单独作为输入超窗证据。 */
+function classifyInputLimit(detail: string, status?: number): "context" | "payload" | undefined {
+  if (status === 401 || status === 403 || status === 408 || status === 429) return;
+  const text = detail.toLowerCase().replace(/[_-]/g, " ");
+  if (/authentication|unauthori[sz]ed|forbidden|permission|invalid api key|access denied|content ?filter|content ?policy|safety|内容过滤|鉴权|无权限/.test(text)) return;
+  if (/rate limit|too many requests|per minute|\btpm\b|quota|insufficient (balance|credit)|余额|每分钟|限流/.test(text)) return;
+  if (/output (?:token |length )?limit|finish reason|输出长度|输出截断/.test(text)) return;
+  // 文件、像素和字节约束不是 token 窗口；仅在明确超限时阻止网关重试。
+  if (/\b(?:files?|images?) (?:size|resolution|dimensions?|count|limit|(?:is |are )?too (?:large|big)|exceed\w*)\b|\b(?:pixels?|payload|request (?:body|entity|size)|bytes?)\b|文件大小|图片大小|图像大小|分辨率|请求体|字节/.test(text)) {
+    return /exceed|too (?:large|big|long|many)|limit|maximum|超限|超过|超出|过大|上限/.test(text) ? "payload" : undefined;
+  }
+  if (/\brequest too large\b/.test(text)) return "payload";
+  const context = /\b(?:context (?:length|window) (?:is )?exceeded|too many input tokens|(?:prompt|input|context) (?:length )?(?:is )?too long)\b/.test(text)
+    || /\b(?:input|prompt|messages?)\b.{0,64}\bexceed(?:s|ed)?\b.{0,64}\b(?:context|tokens?|length)\b/.test(text)
+    || /\bmaximum context length\b|\bexceed\w* (?:the )?(?:maximum )?context (?:length|window)/.test(text)
+    || /(?:输入|提示词|上下文)(?:长度|窗口|内容|文本|token数)?(?:过长|超限|超窗|超出|超过)/.test(text);
+  return context ? "context" : status === 413 ? "payload" : undefined;
 }
 
-/**
- * 创建按行解析 SSE 的消费器，逐段回调增量并累加工具调用分片与用量。
- *
- * 浏览器端从 `ReadableStream` 读、桌面端从 Rust 代理事件读，两者都归结为「一串 UTF-8 文本
- * 片段」；把按行切分与增量合并收敛在这里，两条链路才能保证解析行为完全一致。
- */
-function createSseReader(
-  onDelta: (delta: ChatDelta) => void,
-  pending: Map<number, ToolCallAccumulator>,
-  consumeUsage: (usage: UsageInfo) => void,
-): SseReader {
-  let buffer = "";
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
-/** 函数级说明（开发者 Jan）：执行 absorb 的单一职责，并返回可供调用方继续处理的结果。 */
-  const absorb = (delta: ParsedLine) => {
-    if (delta.usage) consumeUsage(delta.usage);
-    for (const call of delta.toolCalls) {
-      const current = pending.get(call.index) ?? {
-        index: call.index,
-        id: null,
-        name: null,
-        arguments: "",
-      };
-      if (call.id) current.id = call.id;
-      if (call.name) current.name = call.name;
-      if (call.arguments) current.arguments += call.arguments;
-      pending.set(call.index, current);
+function invalidResponse(message: string): never {
+  throw new StreamResponseError("invalidResponse", message);
+}
+
+/** 有些网关在 HTTP 200 的 SSE 里才给出错误，状态码也可能放在 error.code。 */
+function streamEventError(payload: unknown, label = "模型流内错误"): StreamResponseError {
+  const { message, code, status, detail, limit } = modelErrorInfo(payload);
+  const text = `${label}：${(message || code || "服务端返回错误事件").slice(0, 200)}`;
+  if (/content[_ -]?filter|content[_ -]?policy|safety|内容过滤/i.test(detail)) {
+    return new StreamResponseError("contentFilter", text, false, code, status);
+  }
+  if (limit) return new StreamResponseError(limit === "context" ? "contextLimit" : "streamError", text, false, code, status);
+  const transient = status === 408 || status === 429;
+  const permanent = /invalid[_ -]|bad[_ -]request|authentication|unauthori[sz]ed|forbidden|permission|access[_ -]denied|not[_ -]found|insufficient[_ -]quota|unsupported/i;
+  const retryable = transient || (!(status >= 400 && status < 500) && !permanent.test(detail));
+  return new StreamResponseError("streamError", text, retryable, code, status);
+}
+
+function readText(value: unknown, field: string): string {
+  if (value == null) return "";
+  if (typeof value !== "string") invalidResponse(`模型流中的 ${field} 不是字符串。`);
+  return value;
+}
+
+/** 只允许同一 index 的参数续写，不能以新 id/name 覆盖已有调用。 */
+function mergeToolCalls(pending: Map<number, ToolCallAccumulator>, calls: unknown) {
+  if (calls == null) return;
+  if (!Array.isArray(calls)) invalidResponse("模型返回的 tool_calls 不是数组。");
+  const indices = new Set<number>();
+  for (const call of calls) {
+    if (!isRecord(call) || (call.type != null && call.type !== "function")) {
+      invalidResponse("模型返回了无效的工具调用。");
     }
-  };
+    // 部分网关省略单个调用的 index；多个调用时不能猜测分片归属。
+    const index = call.index === undefined && calls.length === 1 && pending.size <= 1 ? 0 : call.index;
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || indices.has(index)) {
+      invalidResponse("工具调用 index 无效或重复。");
+    }
+    indices.add(index);
+    const fn = call.function ?? {};
+    if (!isRecord(fn)) invalidResponse("工具调用 function 格式错误。");
+    const id = readText(call.id, "id");
+    const name = readText(fn.name, "function.name");
+    const current: ToolCallAccumulator = pending.get(index) ?? { index, arguments: "" };
+    if ((id && current.id && current.id !== id) || (name && current.name && current.name !== name)) {
+      invalidResponse(`工具调用 ${index} 的 id 或名称发生冲突。`);
+    }
+    if (id) current.id = id;
+    if (name) current.name = name;
+    current.arguments += readText(fn.arguments, "function.arguments");
+    pending.set(index, current);
+  }
+}
+
+/** 整批校验通过后才返回，绝不丢弃坏调用或用工具名补造 id。 */
+function completeToolCalls(pending: Map<number, ToolCallAccumulator>): ToolCall[] {
+  const ids = new Set<string>();
+  const calls: ToolCall[] = [];
+  for (let index = 0; index < pending.size; index++) {
+    const call = pending.get(index);
+    if (!call || !call.id?.trim() || !call.name?.trim()) {
+      invalidResponse(`工具调用 ${index} 缺失或没有有效的 id、名称。`);
+    }
+    if (ids.has(call.id.trim())) invalidResponse("工具调用 id 重复。");
+    ids.add(call.id.trim());
+    let args: unknown;
+    try { args = JSON.parse(call.arguments); } catch {
+      invalidResponse(`工具调用 ${index} 的参数不是完整的 JSON。`);
+    }
+    if (!isRecord(args)) invalidResponse(`工具调用 ${index} 的参数必须是 JSON 对象。`);
+    calls.push({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } });
+  }
+  return calls;
+}
+
+function checkFinishReason(reason: unknown): "stop" | "tool_calls" {
+  switch (reason) {
+    case "stop":
+    case "tool_calls":
+      return reason;
+    case "length":
+    case "max_tokens":
+    case "max_output_tokens":
+      throw new StreamResponseError("outputLimit", `模型输出达到长度上限（${reason}），回复已截断。`);
+    case "content_filter":
+    case "safety":
+    case "blocked":
+      throw new StreamResponseError("contentFilter", `模型输出被内容过滤（${reason}）。`);
+    case "error":
+    case "server_error":
+      throw new StreamResponseError("streamError", `模型流异常结束（${reason}）。`);
+    default:
+      invalidResponse(`模型流返回异常 finish_reason：${String(reason)}`);
+  }
+}
+
+function isErrorFrame(frame: Record<string, unknown>): boolean {
+  return frame.error != null || isErrorEvent(frame.type) || isErrorEvent(frame.event)
+    || (frame.choices == null && (frame.code != null || frame.type != null)
+      && (typeof frame.message === "string" || modelErrorInfo(frame).limit != null));
+}
+
+function isErrorEvent(name: unknown): boolean {
+  return typeof name === "string" && /(^|[._-])(error|failed|failure)$/i.test(name);
+}
+
+/** 两种传输共用一个解析状态。结束标记只是候选，尾行、错误事件和整批工具均通过后才报告成功。 */
+function createSseReader({ trace, onDelta, signal }: Partial<Pick<StreamChatOptions, "trace" | "onDelta" | "signal">>) {
+  const pending = new Map<number, ToolCallAccumulator>();
+  let usage: UsageInfo | null = null;
+  let buffer = "";
+  let errorEvent = false;
+  let protocolDone = false;
+  let finishReason: "stop" | "tool_calls" | undefined;
+  let hasContent = false;
+
+  function consumeFrame(frame: unknown) {
+    if (errorEvent) throw streamEventError(frame);
+    if (!isRecord(frame)) invalidResponse("模型流中的 JSON 不是对象。");
+    if (isErrorFrame(frame)) throw streamEventError(frame);
+    usage = parseUsage(frame.usage) ?? usage;
+    if (frame.choices == null) return; // 仅用量或心跳
+    if (!Array.isArray(frame.choices)) invalidResponse("模型流中的 choices 不是数组。");
+    const ended = protocolDone || finishReason != null;
+    for (const choice of frame.choices) {
+      if (!isRecord(choice)) invalidResponse("模型流中的 choice 格式错误。");
+      const delta = choice.delta ?? {};
+      if (!isRecord(delta)) invalidResponse("模型流中的 delta 格式错误。");
+      if (choice.error != null) throw streamEventError(choice);
+      if (delta.error != null) throw streamEventError(delta);
+      if (choice.finish_reason != null) {
+        trace?.({ kind: "event", name: "finish_reason", data: choice.finish_reason });
+        const reason = checkFinishReason(choice.finish_reason);
+        if (finishReason && reason !== finishReason) invalidResponse("模型流的结束原因相互冲突。");
+        finishReason = reason;
+      }
+      // 请求只含一个候选，不能把多个候选的文本或工具拼成一轮。
+      if (frame.choices.length > 1 || (choice.index != null && choice.index !== 0)) {
+        invalidResponse("模型流返回了非预期的候选。");
+      }
+      const reasoning = readText(delta.reasoning ?? delta.reasoning_content, "reasoning");
+      const content = readText(delta.content, "content");
+      if (delta.function_call != null) invalidResponse("模型流返回了缺少调用 id 的旧式 function_call。");
+      if (ended && (reasoning || content || delta.tool_calls != null)) invalidResponse("模型在结束标记后继续输出。");
+      mergeToolCalls(pending, delta.tool_calls);
+      if (content.trim()) hasContent = true;
+      if (reasoning || content) onDelta?.({ reasoning, content });
+    }
+  }
+
+  function line(raw: string) {
+    const text = raw.trim();
+    if (text.startsWith(":")) return;
+    if (text.startsWith("event:")) {
+      if (errorEvent) throw streamEventError(null);
+      errorEvent = isErrorEvent(text.slice(6).trim());
+      return;
+    }
+    if (!text && errorEvent) throw streamEventError(null);
+    if (text.startsWith("error:")) throw streamEventError(text.slice(6).trim());
+    if (!text.startsWith("data:")) return;
+    const data = text.slice(5).trim();
+    if (!errorEvent) {
+      if (!data || /^(?:ping|\[PING\]|heartbeat|keep-alive)$/i.test(data)) return;
+      if (data === "[DONE]") {
+        protocolDone = true;
+        trace?.({ kind: "event", name: "protocol_done" });
+        return;
+      }
+    }
+    let frame: unknown;
+    try { frame = JSON.parse(data); } catch {
+      if (errorEvent) throw streamEventError(data);
+      trace?.({ kind: "event", name: "invalid_sse_json" });
+      invalidResponse("模型流中包含损坏的 JSON 分片。");
+    }
+    consumeFrame(frame);
+  }
 
   return {
-    push(text) {
-      buffer += text;
-      // 按行切分，最后一段可能是半包，留到下次拼接
-      const lines = buffer.split("\n");
+    push(text: string) {
+      trace?.({ kind: "chunk", text });
+      const lines = (buffer + text).split("\n");
       buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const delta = parseLine(line);
-        if (!delta) continue;
-        absorb(delta);
-        if (delta.reasoning.length > 0 || delta.content.length > 0) {
-          onDelta({ reasoning: delta.reasoning, content: delta.content });
-        }
-      }
+      for (const raw of lines) line(raw);
     },
-    close() {
-      // 流末尾没有换行时可能残留最后一个完整分片（用量分片常紧跟 [DONE]），补解析一次
-      const tail = parseLine(buffer);
-      if (tail) absorb(tail);
-      buffer = "";
+    close(): StreamChatResult {
+      try {
+        if (buffer) line(buffer);
+        if (errorEvent) throw streamEventError(null);
+      } finally {
+        trace?.({ kind: "event", name: "transport_eof", data: { protocolDone, finishReason: !!finishReason } });
+      }
+      if (signal?.aborted) throw signal.reason;
+      if (!protocolDone && !finishReason) {
+        throw new StreamResponseError("incompleteStream", "模型流意外断开，未收到 [DONE] 或正常结束原因。");
+      }
+      const toolCalls = completeToolCalls(pending);
+      if (finishReason === "tool_calls" && !toolCalls.length) invalidResponse("模型以 tool_calls 结束但没有返回工具调用。");
+      if (!hasContent && !toolCalls.length) {
+        throw new StreamResponseError("emptyResponse", "模型未返回有效正文或工具调用。");
+      }
+      trace?.({ kind: "done", reason: protocolDone ? "protocol_done" : "finish_reason", completed: true });
+      return { toolCalls, usage };
     },
   };
 }
@@ -400,15 +535,18 @@ async function* decodeResponseBody(
 ): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
+  let ended = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       yield decoder.decode(value, { stream: true });
     }
+    ended = true;
     const tail = decoder.decode();
     if (tail.length > 0) yield tail;
   } finally {
+    if (!ended) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
@@ -426,9 +564,10 @@ async function streamViaModelProxy(
   url: string,
   key: string,
   payload: unknown,
-  reader: SseReader,
+  onChunk: (text: string) => void,
   signal?: AbortSignal,
   trace?: ModelTraceSink,
+  reloadTicket?: string,
 ): Promise<void> {
   // 已中断的请求不必再发：此时 Rust 侧还没登记取消句柄，停止信号会落空、请求照跑
   if (signal?.aborted) throw signal.reason;
@@ -454,17 +593,17 @@ async function streamViaModelProxy(
     inactivityTimer = setTimeout(() => {
       if (finished) return;
       finished = true;
-      failure = new Error(
+      failure = new StreamResponseError(
+        "streamTimeout",
         `流式响应超时：${Math.floor(STREAM_INACTIVITY_TIMEOUT_MS / 1000)} 秒未收到任何数据，上游可能已静默断流。`,
       );
       settle();
       void abortModelStream(requestId).catch(() => {});
     }, STREAM_INACTIVITY_TIMEOUT_MS);
   };
-  armInactivity();
   trace?.({ kind: "event", name: "transport_start", data: { requestId, transport: "desktop", url } });
-/** 函数级说明（开发者 Jan）：执行 forwardAbort 的单一职责，并返回可供调用方继续处理的结果。 */
   const forwardAbort = () => {
+    if (finished) return;
     failure = signal?.reason ?? new DOMException("请求已中断", "AbortError");
     finished = true;
     settle();
@@ -475,11 +614,11 @@ async function streamViaModelProxy(
 
   const unlisten = await listenModelStream((event) => {
     if (finished || event.requestId !== requestId) return;
-    armInactivity();
     if (event.kind !== "chunk") finished = true;
     switch (event.kind) {
       case "chunk":
-        try { reader.push(event.text ?? ""); }
+        if (event.text) armInactivity();
+        try { onChunk(event.text ?? ""); }
         catch (error) {
           failure = error;
           finished = true;
@@ -512,7 +651,8 @@ async function streamViaModelProxy(
     signal?.addEventListener("abort", forwardAbort, { once: true });
     if (signal?.aborted) forwardAbort();
     else {
-      void startModelStream({ requestId, url, key, payload }).catch((error: unknown) => {
+      armInactivity();
+      void startModelStream({ requestId, url, key, payload, reloadTicket }).catch((error: unknown) => {
         if (finished) return;
         failure = Object.assign(new Error(describeTraceError(error), { cause: error }), { traceReason: "startup_error" });
         finished = true;
@@ -522,7 +662,6 @@ async function streamViaModelProxy(
     await settled;
     if (failure !== null) throw failure;
     trace?.({ kind: "event", name: "http_response", data: { status: 200, inferred: true } });
-    reader.close();
   } finally {
     disarmInactivity();
     unlisten();
@@ -537,7 +676,7 @@ export async function streamChatCompletion(
   const hasTools = (options.tools?.length ?? 0) > 0;
   const url = chatEndpoint(options.url);
   const { trace } = options;
-  const diagnostic = createStreamTrace(trace);
+  const reader = createSseReader(options);
   let failureReason = "startup_error";
   // 请求体在这里构造一次：Rust 侧只做转发，不感知协议字段
   const payload = {
@@ -546,34 +685,18 @@ export async function streamChatCompletion(
     stream: true,
     // 让服务端在流末尾补一个 usage 分片；不返回时前端不展示用量，不做本地估算
     stream_options: { include_usage: true },
+    ...(Number.isFinite(options.maxTokens) ? { max_tokens: options.maxTokens } : {}),
     ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
     ...(hasTools ? { tools: options.tools, tool_choice: "auto" } : {}),
   };
   trace?.({ kind: "request", payload });
   trace?.({ kind: "event", name: "request_metadata", data: { url, transport: isDesktopRuntime() ? "desktop" : "browser" } });
 
-  const pending = new Map<number, ToolCallAccumulator>();
-  // 服务端可能不止回一次用量（分片合并场景），取最后一次即最终值
-  let usage: UsageInfo | null = null;
-  const reader = createSseReader(options.onDelta, pending, (next) => {
-    usage = next;
-  });
-  // 转储要的是服务端原文，因此包装一层在解析之前记下分片，而不是记解析后的增量
-  const traced: SseReader = {
-    push(text) {
-      diagnostic.chunk(text);
-      reader.push(text);
-    },
-    close() {
-      reader.close();
-    },
-  };
-
   try {
     if (options.signal?.aborted) throw options.signal.reason;
     failureReason = "transport_error";
     if (isDesktopRuntime()) {
-      await streamViaModelProxy(url, options.key, payload, traced, options.signal, trace);
+      await streamViaModelProxy(url, options.key, payload, reader.push, options.signal, trace, options.reloadTicket);
     } else {
       const response = await fetch(url, {
         method: "POST",
@@ -592,28 +715,20 @@ export async function streamChatCompletion(
         trace?.({ kind: "response", payload: text });
         throw new HttpError(response.status, text);
       }
-      if (!response.body) throw new Error("模型服务未返回流式响应");
-
-      for await (const text of decodeResponseBody(response.body)) traced.push(text);
-      traced.close();
+      if (!response.body) throw new StreamResponseError("incompleteStream", "模型服务未返回流式响应");
+      for await (const text of decodeResponseBody(response.body)) {
+        if (options.signal?.aborted) throw options.signal.reason;
+        reader.push(text);
+      }
     }
+    return reader.close();
   } catch (error) {
-    const reason = error && typeof error === "object" && "traceReason" in error ? String(error.traceReason) : failureReason;
-    diagnostic.error(error, options.signal?.aborted || (error instanceof DOMException && error.name === "AbortError") ? "aborted" : reason);
+    const aborted = options.signal?.aborted || (error instanceof DOMException && error.name === "AbortError");
+    const reason = error instanceof StreamResponseError ? error.reason
+      : isRecord(error) && "traceReason" in error ? String(error.traceReason) : failureReason;
+    traceStreamError(trace, error, aborted ? "aborted" : reason);
     throw error;
   }
-  diagnostic.end();
-
-  const toolCalls: ToolCall[] = [...pending.values()]
-    .sort((left, right) => left.index - right.index)
-    .filter((item) => item.name !== null)
-    .map((item) => ({
-      id: item.id ?? item.name ?? "",
-      type: "function",
-      function: { name: item.name as string, arguments: item.arguments },
-    }));
-
-  return { toolCalls, usage };
 }
 
 /** 一次非流式对话请求的参数 */
@@ -629,6 +744,10 @@ export interface ChatCompletionOptions {
   signal?: AbortSignal;
   /** 单次请求超时（毫秒）；到点自动中止并抛出 AbortError。不传表示不额外限时 */
   timeoutMs?: number;
+  /** 有界摘要的输出预留；启用时只接受正常结束的文本。 */
+  maxTokens?: number;
+  /** 服务端返回用量时的回调；摘要等非流式调用据此计入任务预算 */
+  onUsage?: (usage: UsageInfo) => void;
   /** 请求与响应的转储出口；不传即不转储 */
   trace?: ModelTraceSink;
   /** 失败后的自动重试次数（指数退避）；不传表示不重试。用户中断与请求超时不重试 */
@@ -657,15 +776,14 @@ export async function requestChatCompletion(options: ChatCompletionOptions): Pro
     } catch (error) {
       // 三类失败不重试：用户主动中断 / 请求超时（AbortError）是意图或大概率复现；
       // 4xx（408/429 除外）是确定性错误——请求本身不会被接受，重试只会原样再失败并多花费用
-      if (error instanceof DOMException && error.name === "AbortError") throw error;
-      if (error instanceof HttpError && error.status >= 400 && error.status < 500
-        && error.status !== 408 && error.status !== 429) throw error;
+      if (options.signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error;
+      if ((error instanceof StreamResponseError || error instanceof HttpError) && !error.retryable) throw error;
       lastError = error;
     }
   }
   // 重试耗尽：把已重试的事实写进错误信息，调用方与用户能区分「没重试就失败」和「重试了也没用」
   if (retries > 0 && lastError instanceof Error && !lastError.message.includes("已自动重试")) {
-    return await Promise.reject(new Error(`${lastError.message}（已自动重试 ${retries} 次仍失败，可稍后重试或检查模型服务状态）`));
+    lastError.message += `（已自动重试 ${retries} 次仍失败，可稍后重试或检查模型服务状态）`;
   }
   throw lastError;
 }
@@ -691,6 +809,7 @@ async function requestChatCompletionOnce(options: ChatCompletionOptions): Promis
       model: options.model,
       messages: options.messages,
       stream: false,
+      max_tokens: options.maxTokens,
     };
     options.trace?.({ kind: "request", payload: requestBody });
     options.trace?.({ kind: "event", name: "request_metadata", data: { url, transport: isDesktopRuntime() ? "desktop" : "browser" } });
@@ -715,7 +834,7 @@ async function requestChatCompletionOnce(options: ChatCompletionOptions): Promis
     }
     options.trace?.({ kind: "event", name: "http_response", data: { status } });
     failureReason = status < 200 || status >= 300 ? "http_error" : "response_parse_error";
-    let payload: { choices?: { message?: { content?: string | null }; finish_reason?: string }[] };
+    let payload: { choices?: { message?: { content?: string | null; tool_calls?: unknown }; finish_reason?: string }[] };
     try { payload = JSON.parse(text) as typeof payload; }
     catch (error) {
       options.trace?.({ kind: "response", payload: text });
@@ -726,13 +845,32 @@ async function requestChatCompletionOnce(options: ChatCompletionOptions): Promis
     if (status < 200 || status >= 300) {
       throw new HttpError(status, text);
     }
+    if (isRecord(payload) && isErrorFrame(payload)) {
+      throw streamEventError(payload, "模型响应错误");
+    }
+    const rawUsage = (payload as { usage?: unknown }).usage;
+    const usage = parseUsage(rawUsage);
+    if (usage) options.onUsage?.(usage);
+    else if (isRecord(rawUsage) && typeof rawUsage.total_tokens === "number" && Number.isFinite(rawUsage.total_tokens) && rawUsage.total_tokens > 0) {
+      options.onUsage?.({ promptTokens: 0, completionTokens: 0, reasoningTokens: 0, totalTokens: rawUsage.total_tokens });
+    }
     for (const choice of payload.choices ?? []) {
+      if (isRecord(choice) && isErrorFrame(choice)) throw streamEventError(choice, "模型响应错误");
       if (choice.finish_reason != null) options.trace?.({ kind: "event", name: "finish_reason", data: choice.finish_reason });
     }
+    if (options.maxTokens != null) {
+      const choice = payload.choices?.[0];
+      if (!choice || checkFinishReason(choice.finish_reason) !== "stop" || typeof choice.message?.content !== "string"
+        || choice.message.tool_calls != null) {
+        invalidResponse("摘要未返回完整文本。");
+      }
+    }
+    controller.signal.throwIfAborted();
     options.trace?.({ kind: "done", reason: "response_received", completed: true });
     return payload.choices?.[0]?.message?.content ?? "";
   } catch (error) {
-    options.trace?.({ kind: "error", message: describeTraceError(error), reason: controller.signal.aborted ? "aborted" : failureReason });
+    const reason = error instanceof StreamResponseError ? error.reason : failureReason;
+    options.trace?.({ kind: "error", message: describeTraceError(error), reason: controller.signal.aborted ? "aborted" : reason });
     throw error;
   } finally {
     if (timer !== null) clearTimeout(timer);

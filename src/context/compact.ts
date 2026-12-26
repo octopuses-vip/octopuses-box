@@ -190,40 +190,58 @@ export function pruneConversationForEmergency(
   const markerLines = [`（${reason}，共 ${dropped} 条消息。）`];
   if (summaryText.trim().length > 0) markerLines.push("", summaryText.trim());
   const marker: ChatMessage = { role: "user", content: markerLines.join("\n") };
-  const head = dropFrom > 0 ? [messages[0]] : [];
-  messages.splice(dropFrom > 0 ? 1 : 0, dropUntil - (dropFrom > 0 ? 1 : 0), ...head, marker);
+  // [0, dropFrom) 已原样保留。再插入头部会在每次压缩后复制整段系统规则和历史摘要。
+  messages.splice(dropFrom, dropped, marker);
   return dropped;
 }
 
-/**
- * 工具输出进入对话前的源头截断（对齐 Codex 的 tool_output_token_limit 思路，开发者 Jan）。
- *
- * 读大文件、大 diff 的工具结果一次性灌进上下文是撑爆窗口的主因，事后压缩远比源头截断
- * 昂贵。单条输出超过 [`TOOL_OUTPUT_TOKEN_LIMIT`] 时保留首尾（前 3/4、后 1/4，保证
- * 报错尾部与文件开头的 import 区都看得见），中间以省略标注替代，并提示模型如何取回
- * 完整内容。超限判定按字符（混合文本按 3 字符/token 取偏大值控制截断粒度），
- * 省略量用 [`estimateTextTokens`] 精确估算。
- */
+/** 工具输出进入对话前的单项估算上限。 */
 export const TOOL_OUTPUT_TOKEN_LIMIT = 8000;
 
-/** 截断后保留的头部比例：多数工具输出的关键信息（路径、开头、报错尾部）分布在这里 */
-const TOOL_OUTPUT_HEAD_RATIO = 0.75;
-/** token 的粗略字符换算：中文 1 字/token、其余 4 字符/token，混合文本取偏大值控制截断粒度 */
-const CHARS_PER_TOKEN = 3;
+/** 按原文顺序摘录路径、状态和错误，长行只取命中位置附近，避免日志挤掉首尾。 */
+function evidence(content: string, budget: number): string {
+  const patterns = [
+    /结果未知|未完成|待核对|unknown|尚未|待办|TODO/i,
+    /失败|错误|异常|拒绝|error|failed|exception|denied|fatal|EACCES|ENOENT/i,
+    /状态|成功|已完成|已写入|退出码|status|success|exit[_ ]?code|pending|completed/i,
+    /路径|path|[\\/][\w.-]+|\.\w+:/i,
+  ];
+  const excerpts = new Map<number, string>();
+  for (const pattern of patterns) {
+    const index = content.search(pattern);
+    if (index < 0) continue;
+    const start = Math.max(content.lastIndexOf("\n", index) + 1, index - 32);
+    let line = content.slice(start, index + 128).split("\n", 1)[0];
+    if (estimateTextTokens(line) > budget) {
+      line = content.slice(index, index + 32).split("\n", 1)[0];
+    }
+    const size = estimateTextTokens(line);
+    if (excerpts.has(start) || size > budget) continue;
+    excerpts.set(start, line);
+    budget -= size + 1;
+  }
+  return [...excerpts].sort(([a], [b]) => a - b).map(([, line]) => line).join("\n");
+}
 
-export function truncateToolOutput(content: string): string {
-  const maxChars = TOOL_OUTPUT_TOKEN_LIMIT * CHARS_PER_TOKEN;
-  if (content.length <= maxChars) return content;
-  const headChars = Math.floor(maxChars * TOOL_OUTPUT_HEAD_RATIO);
-  const tailChars = maxChars - headChars;
-  const omitted = content.slice(headChars, content.length - tailChars);
-  return [
-    content.slice(0, headChars),
-    "",
-    `[……中间省略约 ${estimateTextTokens(omitted)} token（${omitted.length} 字符）。输出过长已截断以保护上下文窗口；如需完整内容，请用更小范围的方式重新获取（例如分段读取文件或缩小查询条件）。]`,
-    "",
-    content.slice(content.length - tailChars),
-  ].join("\n");
+/** 源头、整批限量和恢复共用同一估算；二分保留首尾，省略提示和证据也占预算。 */
+export function truncateToolOutput(content: string, budget = TOOL_OUTPUT_TOKEN_LIMIT): string {
+  if (estimateTextTokens(content) <= budget) return content;
+  const facts = evidence(content, Math.min(192, Math.floor(budget * 0.65)));
+  const marker = facts ? `\n[省略，关键摘录]\n${facts}\n[…]\n` : "\n[中间省略]\n";
+  let best = budget >= 1 ? "…" : "";
+  let low = 0, high = Math.min(content.length, budget * 8);
+  while (low <= high) {
+    const keep = Math.floor((low + high) / 2);
+    let head = Math.ceil(keep / 2), tail = content.length - Math.floor(keep / 2);
+    if (/[\uD800-\uDBFF]/.test(content.charAt(head - 1))) head--;
+    if (/[\uDC00-\uDFFF]/.test(content.charAt(tail))) tail++;
+    const candidate = content.slice(0, head) + marker + content.slice(tail);
+    if (estimateTextTokens(candidate) <= budget) {
+      best = candidate;
+      low = keep + 1;
+    } else high = keep - 1;
+  }
+  return best;
 }
 
 /** 摘要请求的系统提示：明确保留什么、丢什么、什么格式 */

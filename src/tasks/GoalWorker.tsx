@@ -1,4 +1,6 @@
 import { useEffect } from "react";
+import { takeInterruptedStreams } from "../app/desktop/models";
+import { recoverStreams } from "./reload";
 import { useAppStore } from "../app/state";
 import { useAgentRun, threadRuns } from "../hooks/useAgentRun";
 import { changeGoal, taskKey, taskState, useTaskStore } from "./store";
@@ -6,7 +8,16 @@ const running = new Set<string>();
 const recovered = new Set<string>();
 /** Continue active goals while the client is running; require explicit recovery after restart. */
 export function GoalWorker() {
-  const { run } = useAgentRun(); const ready = useAppStore((s) => s.sessionsRestored); const scope = useAppStore((s) => s.cachePath);
+  const { run, resume } = useAgentRun(); const ready = useAppStore((s) => s.sessionsRestored); const scope = useAppStore((s) => s.cachePath);
+  const error = useAppStore(s => s.sessionsRestoreError);
+  // 会话和模型并行加载，连接尚未就绪时不要消耗仅有的一次交接机会。
+  const modelReady = useAppStore(s => s.modelConfigStatus === "ready");
+  useEffect(() => {
+    if (!ready || error || !scope || !modelReady) return;
+    void takeInterruptedStreams().then(tickets => recoverStreams(scope, tickets, (r, progress, hash) =>
+      resume(scope, r.threadId, r.id, r.revision ?? 0, false, { progress, hash })))
+      .catch(() => useAppStore.getState().showNotice('无法读取窗口恢复记录，请检查任务面板。'));
+  }, [ready, scope, error, modelReady, resume]);
   const tasks = useTaskStore((s) => s.tasks);
   useEffect(() => {
     if (!ready) return;

@@ -22,14 +22,16 @@ import type { Thread } from "../app/types";
 export const RUN_SUBAGENT_TOOL_NAME = "run_subagent";
 
 /** 允许委派的最大嵌套深度：深度 < 本值的会话才挂出本工具 */
-export const MAX_SUBAGENT_DEPTH = 2;
+export const MAX_SUBAGENT_DEPTH = 1;
 /** 同一父会话同时运行的子会话上限 */
 export const MAX_SUBAGENT_CONCURRENCY = 3;
 
 /** 回填给父会话的子代理结果上限，避免超长正文撑爆父会话上下文 */
 export const SUBAGENT_OUTPUT_LIMIT = 8_000;
 
-/** 子代理工具：参数只有「任务」与可选的「指定 Agent」 */
+export const REVIEW_REQUEST_LIMIT = 50;
+
+/** 子代理工具：可指定 Agent 或委派只读审查。 */
 export const RUN_SUBAGENT_TOOL: ChatTool = {
   type: "function",
   function: {
@@ -47,6 +49,10 @@ export const RUN_SUBAGENT_TOOL: ChatTool = {
           description:
             "交给子代理独立完成的完整任务描述，需自包含：说明目标、涉及的目录或文件、期望的输出形式。",
         },
+        readOnly: {
+          type: "boolean",
+          description: "只读审查或调研时设为 true，不允许修改，使用更小的请求预算。省略默认 false。",
+        },
         agentId: {
           type: "string",
           description:
@@ -63,7 +69,7 @@ export function buildSubagentHint(allowed: boolean): string {
   if (!allowed) return "";
   return [
     "子代理：当任务可以拆成互不依赖的子任务、或需要独立上下文深入探索时，可用 run_subagent 委派；",
-    `同一时间最多并行 ${MAX_SUBAGENT_CONCURRENCY} 个子代理，子代理只回传最终正文。`,
+    `独立只读审查在同一轮连续调用并设置 readOnly=true，最多并行 ${MAX_SUBAGENT_CONCURRENCY} 个，每个最多 ${REVIEW_REQUEST_LIMIT} 次请求（含最终总结）；需要写入或运行命令的任务串行执行。子代理不能再次委派。`,
     "委派时把任务描述写完整、自包含，不要依赖当前会话里未说明的背景；能在当前会话直接完成的简单任务不要委派。",
   ].join("");
 }
@@ -75,23 +81,25 @@ export interface SubagentArgs {
   prompt: string;
   /** 指定的 Agent id；未指定为 null（继承父会话绑定） */
   agentId: string | null;
+  readOnly: boolean;
 }
 
 /** 解析 run_subagent 参数（开发者 Jan）；缺 prompt 时返回可读错误让模型自行纠正 */
 export function parseSubagentArgs(argumentsJson: string): SubagentArgs {
-  let payload: unknown;
+  const invalid = { ok: false, prompt: "", agentId: null, readOnly: false };
+  let record: { prompt?: unknown; agentId?: unknown; readOnly?: unknown };
   try {
-    payload = JSON.parse(argumentsJson.trim() || "{}");
+    record = JSON.parse(argumentsJson.trim() || "{}") ?? {};
   } catch {
-    return { ok: false, output: '工具参数不是合法 JSON，请按 { "prompt": "..." } 调用。', prompt: "", agentId: null };
+    return { ...invalid, output: '工具参数不是合法 JSON，请按 { "prompt": "..." } 调用。' };
   }
-  const record = payload as { prompt?: unknown; agentId?: unknown };
   const prompt = typeof record.prompt === "string" ? record.prompt.trim() : "";
-  if (prompt.length === 0) {
-    return { ok: false, output: "run_subagent 缺少非空 prompt（子代理的任务描述）。", prompt: "", agentId: null };
+  if (!prompt) return { ...invalid, output: "run_subagent 缺少非空 prompt（子代理的任务描述）。" };
+  if (record.readOnly !== undefined && typeof record.readOnly !== "boolean") {
+    return { ...invalid, output: "run_subagent 的 readOnly 必须是布尔值。" };
   }
   const rawAgent = typeof record.agentId === "string" ? record.agentId.trim() : "";
-  return { ok: true, output: "", prompt, agentId: rawAgent.length > 0 ? rawAgent : null };
+  return { ok: true, output: "", prompt, agentId: rawAgent || null, readOnly: record.readOnly === true };
 }
 
 /**
@@ -110,7 +118,8 @@ export function threadDepth(threads: Thread[], threadId: string): number {
     depth += 1;
     current = byId.get(current)?.parentThreadId ?? null;
   }
-  return depth;
+  // 自指同样是异常的子会话，不能当成可委派的根会话。
+  return current ? Math.max(1, depth) : depth;
 }
 
 /** 截断子代理回填正文（开发者 Jan） */

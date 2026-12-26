@@ -60,9 +60,11 @@ export type KnowledgeRequest =
   | { op: "embed"; id: string; hash: string; model: string; vector: number[] }
   | { op: "search"; query: string; kind: string; model: string; vector: number[] | null }
   | { op: "export_markdown"; path: string; sources?: KnowledgeSource[] }
+  | { op: "export"; path: string; format: "pretraining"; sources: KnowledgeSource[] }
   | { op: "export"; path: string; format: TrainingFormat | "documents"; sources?: KnowledgeSource[] };
 
 export type TrainingFormat = "messages" | "alpaca" | "sharegpt";
+export type ExportKind = "training" | "pretraining" | "markdown" | "documents";
 
 export interface MarkdownExportFile { name: string; content: string }
 export interface MarkdownExportResult {

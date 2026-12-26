@@ -1,4 +1,5 @@
 /** Store 对外类型契约（开发者 Jan）。 */
+import type { LocalBinding } from "./desktop/localLlm";
 import type {
   AgentItem,
   ArtifactInfo,
@@ -174,6 +175,10 @@ export interface AppStore {
   contextCompactThresholdTokens: number;
   setContextCompactThresholdTokens: (value: number) => void;
 
+  /** 输出预留 token：0 表示按模型窗口自适应（窗口的 1/8、最多 8192） */
+  contextOutputReserveTokens: number;
+  setContextOutputReserveTokens: (value: number) => void;
+
   /* ---------- 模型请求自动重试 ---------- */
   /**
    * 模型请求失败后的自动重试次数（开发者 Jan）。
@@ -345,6 +350,8 @@ export interface AppStore {
   rightPanelMaximized: boolean;
   rightTab: RightTab;
   model: string;
+  localBinding: LocalBinding | null;
+  bindLocalModel: (binding: LocalBinding | null) => void;
   /** 从授权模型中派生的对话模型选项。 */
   modelOptions: ModelOption[];
   /** 后台下发的授权模型原始列表（含 baseUrl / apiKey），仅保存在内存，每次登录重新获取 */

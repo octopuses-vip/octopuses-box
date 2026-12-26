@@ -1,6 +1,10 @@
 /** 桌面适配层：models。运行环境差异在此处理，界面只调用公开函数。 */
 import { type ModelConnection } from "./connectionTypes";
+import { encodeBase64 } from "./encoding";
+import { invokeWithUpload } from "./ipcUpload";
 import { isDesktopRuntime } from "./runtime";
+
+const streamControllers = new Map<string, AbortController>();
 
 /* ============================ 模型请求代理 ============================ */
 
@@ -64,24 +68,34 @@ export async function listenModelStream(
  */
 export async function startModelStream(request: {
   requestId: string;
+  reloadTicket?: string;
   url: string;
   key: string;
   /** 已构造好的请求体：协议细节留在前端，Rust 只负责转发 */
   payload: unknown;
 }): Promise<void> {
   if (!isDesktopRuntime()) throw new Error("模型流式代理仅在桌面端可用。");
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("model_stream", {
-    requestId: request.requestId,
-    url: request.url,
-    key: request.key,
-    payload: request.payload,
-  });
+  const controller = new AbortController();
+  const { requestId, reloadTicket, url, key, payload } = request;
+  streamControllers.set(requestId, controller);
+  try {
+    await invokeWithUpload<void>("model_stream", { requestId, reloadTicket, url, key }, "payload", payload, controller.signal);
+  } finally {
+    streamControllers.delete(requestId);
+  }
 }
 
+
+/** 主窗口换页交接，只消费一次。 */
+export async function takeInterruptedStreams(): Promise<string[]> {
+  if (!isDesktopRuntime()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string[]>("take_interrupted_streams");
+}
 /** 中断一次进行中的模型请求；请求已结束时是空操作 */
 export async function abortModelStream(requestId: string): Promise<void> {
   if (!isDesktopRuntime()) return;
+  streamControllers.get(requestId)?.abort();
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("model_abort", { requestId });
 }
@@ -128,6 +142,38 @@ export async function fetchModelResource(request: {
   }
 }
 
+/**
+ * 经 Rust 侧下载一个 URL 的二进制内容，返回 base64（图像接口返回 `url` 而非 `b64_json` 时的兜底）。
+ *
+ * `model_fetch` 的 `body` 是 UTF-8 文本，二进制图片会被替换成乱码，因此这里走独立命令。
+ */
+export async function fetchBinaryBase64(request: {
+  url: string;
+  key: string;
+  signal?: AbortSignal;
+}): Promise<ModelFetchResult> {
+  if (!isDesktopRuntime()) throw new Error("模型请求代理仅在桌面端可用。");
+  if (request.signal?.aborted) {
+    return { status: 0, body: "", aborted: true };
+  }
+  const requestId = newModelRequestId();
+  const forwardAbort = () => {
+    void abortModelStream(requestId);
+  };
+  request.signal?.addEventListener("abort", forwardAbort, { once: true });
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<ModelFetchResult>("model_fetch_base64", {
+      requestId,
+      url: request.url,
+      key: request.key,
+      timeoutSecs: null,
+    });
+  } finally {
+    request.signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
 /* ============================ 图像生成 ============================ */
 
 /** 一次图像生成的结果：失败时 output 是可读原因，成功时 base64 为图片内容 */
@@ -153,7 +199,7 @@ export async function generateImage(
   signal?: AbortSignal,
 ): Promise<ImageGenerationResult> {
   const url = `${connection.url.replace(/\/+$/, "")}/images/generations`;
-  const body = JSON.stringify({ model, prompt, n: 1, size });
+  const body = JSON.stringify({ model, prompt, n: 1, size, response_format: "b64_json" });
   let status: number;
   let text: string;
   try {
@@ -197,13 +243,41 @@ export async function generateImage(
   const payload = JSON.parse(text) as {
     data?: { b64_json?: string | null; url?: string | null }[];
   };
-  const base64 = payload.data?.[0]?.b64_json ?? null;
+  const item = payload.data?.[0];
+  let base64 = item?.b64_json ?? null;
+  // 上游忽略 response_format、只回 url 时，把远程图片下载成 base64 兜底
+  if (!base64 && item?.url) {
+    base64 = await downloadImageUrl(item.url, connection, signal);
+  }
   if (!base64) {
     return {
       ok: false,
-      output: "图像接口未返回 b64_json 数据，无法落盘预览。",
+      output: "图像接口未返回可用的图片数据（b64_json 或 url），无法落盘预览。",
       base64: null,
     };
   }
   return { ok: true, output: "", base64 };
+}
+
+/** 图像接口只回 `url` 时，把远程图片下载成 base64；失败返回 null，交由调用方降级提示 */
+async function downloadImageUrl(
+  url: string,
+  connection: ModelConnection,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    if (isDesktopRuntime()) {
+      const result = await fetchBinaryBase64({ url, key: connection.key, signal });
+      if (result.aborted) throw new DOMException("请求已中断", "AbortError");
+      if (result.status < 200 || result.status >= 300) return null;
+      return result.body;
+    }
+    const response = await fetch(url, { signal });
+    if (!response.ok) return null;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return encodeBase64(bytes);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    return null;
+  }
 }

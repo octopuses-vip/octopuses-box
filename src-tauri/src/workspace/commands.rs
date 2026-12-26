@@ -9,7 +9,7 @@ use super::{
     types::{RollbackResult, SearchMatch, WorkspacePatchResult, WorkspaceWriteResult},
 };
 use crate::sandbox::SandboxOptions;
-use std::{fs, time::Duration};
+use std::{fs, path::Path, time::Duration};
 use tauri::State;
 
 const DEFAULT_READ_LINES: usize = 2000;
@@ -67,11 +67,33 @@ pub async fn workspace_read_file(
     .map_err(|error| format!("读取文件失败：{error}"))?
 }
 
+pub(super) fn validate_write_size(path: &Path, content: &str) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let original = fs::read_to_string(path)
+        .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
+    let original_lines = original.lines().count();
+    let new_lines = content.lines().count();
+    let source_file = matches!(
+        path.extension().and_then(|value| value.to_str()).unwrap_or_default(),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "java" | "kt" | "kts" | "py" | "go" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "vue" | "svelte"
+    );
+    if source_file && original_lines >= 200 && new_lines * 4 < original_lines * 3 {
+        return Err(format!(
+            "已阻止对已有大型源码文件 {} 的破坏性整体覆盖：原文件 {original_lines} 行，新内容仅 {new_lines} 行（减少超过 25%）。局部修改请使用 apply_patch；如确需大规模重写，请先分段修改并核对差异。",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// 写入工作区内的文件（开发者 Jan），写前先登记检查点。
 ///
 /// threadId / runId 为空时直接拒绝：没有运行标识就无从归属检查点，
 /// 也就无法支持「一键撤销本轮修改」。写入前递归补建父目录，
-/// 目标路径允许尚不存在（新建文件场景）。
+/// 目标路径允许尚不存在（新建文件场景）。已有大型源码文件若整体覆盖后减少超过 25%，
+/// 直接拒绝以防止局部修改意图误删既有实现。
 #[tauri::command]
 pub async fn workspace_write_file(
     state: State<'_, WorkspaceState>,
@@ -87,6 +109,9 @@ pub async fn workspace_write_file(
     }
     let state = state.inner();
     let (root, target) = resolve_path(&project_path, &path, true)?;
+    validate_write_size(&target, &content).map_err(|error| {
+        error.replace(&target.display().to_string(), &display_path(&root, &target))
+    })?;
     let checkpoint_id = ensure_checkpoint(
         state,
         &cache_path,
@@ -195,7 +220,7 @@ pub async fn workspace_apply_patch(
 
 /// 在工作区内全文搜索（开发者 Jan），返回命中文件、行号与该行内容。
 ///
-/// 遍历时跳过软链与 IGNORED_DIRS（.git / node_modules / target 等）以避开依赖与产物目录；
+/// path 可显式指定工作区内的生成目录为起点，遍历子项仍跳过软链、依赖目录与编译产物；
 /// 读不出文本的二进制文件直接略过。limit 被夹在 1..=MAX_SEARCH_LIMIT 之间，
 /// 防止一次搜索把上下文撑爆。
 #[tauri::command]
@@ -203,9 +228,13 @@ pub async fn workspace_search_code(
     project_path: String,
     query: String,
     limit: Option<usize>,
+    path: Option<String>,
 ) -> Result<Vec<SearchMatch>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let root = canonical_workspace(&project_path)?;
+        let (root, dir) = resolve_path(&project_path, path.as_deref().unwrap_or("."), false)?;
+        if !dir.is_dir() {
+            return Err("搜索路径必须是目录".to_string());
+        }
         let query = query.trim();
         if query.is_empty() {
             return Err("搜索内容不能为空".to_string());
@@ -214,7 +243,7 @@ pub async fn workspace_search_code(
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .clamp(1, MAX_SEARCH_LIMIT);
         let mut matches = Vec::new();
-        search_dir(&root, &root, query, limit, &mut matches)?;
+        search_dir(&root, &dir, query, limit, &mut matches)?;
         Ok(matches)
     })
     .await

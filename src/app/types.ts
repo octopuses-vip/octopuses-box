@@ -26,6 +26,24 @@ export type ToolKind =
 
 export type ToolStatus = "running" | "success" | "error";
 
+/** 仅用于父卡片预览，不参与工具协议或模型历史。 */
+export type SubagentActivity =
+  | { id: string; kind: "text" | "notice"; excerpt: string }
+  | { id: string; kind: "tool"; title: string; status: ToolStatus; excerpt: string };
+
+/** 委派卡片的执行快照；时间来自实际活动，不把界面计时器当作心跳。 */
+export interface SubagentProgress {
+  threadId: string;
+  startedAt: number;
+  lastActivityAt: number;
+  phase: "queued" | "preparing" | "thinking" | "responding" | "tool" | "approval" | "settling";
+  detail: string;
+  completedTools: number;
+  totalTools: number;
+  /** 最近的记录在前；旧卡片没有该字段。 */
+  activity?: SubagentActivity[];
+}
+
 export interface DiffLine {
   kind: "add" | "del" | "ctx";
   text: string;
@@ -88,6 +106,10 @@ export type RunStopReason =
   | "timeBudget"
   | "tokenBudget"
   | "userInterrupted"
+  | "incompleteStream" | "outputLimit" | "streamError" | "emptyResponse"
+  | "invalidResponse" | "contentFilter" | "streamTimeout" | "httpError"
+  | "authError" | "transportError" | "contextLimit" | "unfinishedPlan"
+  | "checkpointError" | "toolUncertain" | "clientInterrupted" | "toolError" | "stalled"
   | "error";
 
 /** 每轮回答的执行事实快照，随消息 payload 保存，不读取当前设置还原历史。 */
@@ -131,6 +153,7 @@ export type StreamItem =
       /** 工具结果的完整内容（`output` 只保留展示所需的一段） */
       result?: string;
       videoJobId?: string;
+      subagent?: SubagentProgress;
       plan?: { step: string; status: "pending" | "in_progress" | "completed" }[];
     }
   | {
@@ -470,6 +493,10 @@ export interface RemoteModel {
   supportsImages?: boolean;
   /** Optional declaration that this model accepts the file transcription endpoint. */
   supportsAudioTranscription?: boolean;
+  /** 模型总上下文窗口（token）；后台未下发时缺省 */
+  contextWindowTokens?: number;
+  /** 模型最大输入 token；缺省时按窗口减输出预留推算 */
+  maxInputTokens?: number;
 }
 
 /**

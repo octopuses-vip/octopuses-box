@@ -12,12 +12,12 @@ pub fn available() -> bool {
     cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 /// Create namespace or container arguments with workspace-only writes and optional networking.
-pub fn wrap(command: &str, workspace: &Path, network: bool) -> Option<(String, Vec<String>)> {
+pub fn wrap(argv: &[String], workspace: &Path, network: bool) -> Option<(String, Vec<String>)> {
     let path = workspace.to_string_lossy().to_string();
     if cfg!(target_os = "linux") {
         let mut args = ["--die-with-parent", "--unshare-user", "--unshare-pid", "--ro-bind", "/", "/", "--bind", &path, &path, "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev", "--chdir", &path].map(str::to_string).to_vec();
         if !network { args.push("--unshare-net".into()); }
-        args.extend(["/bin/sh".into(), "-lc".into(), command.into()]); Some(("bwrap".into(), args))
+        args.extend_from_slice(argv); Some(("bwrap".into(), args))
     } else if cfg!(windows) {
         if path.contains(',') { return None; }
         let mut args = ["run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "2g", "--tmpfs", "/tmp", "--mount"].map(str::to_string).to_vec();
@@ -25,6 +25,7 @@ pub fn wrap(command: &str, workspace: &Path, network: bool) -> Option<(String, V
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
         args.extend(["--name".into(), format!("octopuses-command-{}-{stamp}", std::process::id())]);
         if !network { args.extend(["--network".into(), "none".into()]); }
-        args.extend(["-w", "/workspace", "octopuses-runner:local", "/bin/sh", "-lc", command].map(str::to_string)); Some(("docker".into(), args))
+        args.extend(["-w", "/workspace", "octopuses-runner:local"].map(str::to_string));
+        args.extend_from_slice(argv); Some(("docker".into(), args))
     } else { None }
 }

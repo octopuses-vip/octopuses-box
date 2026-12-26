@@ -4,7 +4,7 @@ import { SELECT_WORKSPACE_TOOL } from "../tasks/workspaces";
 import { effectiveWorkspacePath } from "../app/state/workspace";
 import { buildProjectRulesMessage } from "../context/rules";
 import { taskKey, taskState } from "../tasks/store";
-import { TASK_TOOLS, PLAN_READ_TOOLS, runTaskTool, taskToolUnavailableReason } from "../tasks/tools";
+import { TASK_TOOLS, PLAN_READ_TOOLS, executeTaskTool, taskToolUnavailableReason } from "../tasks/tools";
 
 import { callMcpTool } from "../app/desktop/mcp";
 import { classifyWorkspaceCommand } from "../app/desktop/workspace";
@@ -86,11 +86,13 @@ import {
 } from "../tools/ssh";
 import {
   MAX_SUBAGENT_CONCURRENCY,
+  SUBAGENT_OUTPUT_LIMIT,
   MAX_SUBAGENT_DEPTH,
   RUN_SUBAGENT_TOOL_NAME,
   clipSubagentOutput,
   parseSubagentArgs,
 } from "../tools/subagent";
+import { observeSubagentProgress } from "./subagentProgress";
 import { lastAssistantReply } from "../automations/suggestions";
 
 /**
@@ -118,7 +120,8 @@ export interface ToolCallExecutionContext {
   startedAt: number;
   valid: () => boolean;
   push: (item: StreamItem) => void;
-  state: { producedAny: boolean; askPending: boolean };
+  state: { producedAny: boolean; askPending: boolean; ok?: boolean };
+  treeBudget?: import('./treeBudget').TreeBudget;
   canSpawnSubagent: boolean;
   threadId: string;
   threadProjectId: string;
@@ -161,7 +164,9 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
             if (!roots.includes(args.path)) throw new Error("只能选择项目授权的目录");
             if (thread.executionContext === "worktree") throw new Error("请先从 Worktree 切回本地目录");
             useAppStore.getState().setThreadWorkspace(threadId, args.path);
-            return { role: "tool", tool_call_id: call.id, content: `已切换至 ${args.path}\n${await buildProjectRulesMessage(args.path) ?? "无额外目录规则"}` };
+            const rules = await buildProjectRulesMessage(args.path);
+            state.ok = true;
+            return { role: "tool", tool_call_id: call.id, content: `已切换至 ${args.path}\n${rules ?? "无额外目录规则"}` };
           } catch (e) { return { role: "tool", tool_call_id: call.id, content: String(e) }; }
         }
 
@@ -169,8 +174,9 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
           const unavailable = taskToolUnavailableReason(taskKey(cachePath, threadId), tool);
           if (unavailable) return { role: "tool", tool_call_id: call.id, content: unavailable };
           if (!skillToolScope.mounted.has(tool)) return { role: "tool", tool_call_id: call.id, content: "当前未启用此任务工具" };
-          const output = runTaskTool(taskKey(cachePath, threadId), tool, call.function.arguments);
-          push({ id: nextId("item"), type: "tool_call", kind: "plan", title: tool === "update_plan" ? "更新计划" : "目标验收", command: null, status: output.startsWith("任务状态更新失败") ? "error" : "success", output, durationMs: 0, callId: call.id, name: tool, arguments: call.function.arguments, result: output, plan: tool === "update_plan" && !output.startsWith("任务状态更新失败") ? taskState(taskKey(cachePath, threadId)).plan.map((s) => ({ ...s })) : undefined });
+          const { ok, output } = executeTaskTool(taskKey(cachePath, threadId), tool, call.function.arguments);
+          state.ok = ok;
+          push({ id: nextId("item"), type: "tool_call", kind: "plan", title: tool === "update_plan" ? "更新计划" : "目标验收", command: null, status: ok ? "success" : "error", output, durationMs: 0, callId: call.id, name: tool, arguments: call.function.arguments, result: output, plan: tool === "update_plan" && ok ? taskState(taskKey(cachePath, threadId)).plan.map((s) => ({ ...s })) : undefined });
           return { role: "tool", tool_call_id: call.id, content: output };
         }
 
@@ -183,7 +189,9 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
               const approval = await requestApproval({ command: JSON.stringify(args), reason: "页面操作可能修改网站数据", pattern: `browser_live:${args.action}` }, approvalHost);
               if (!approval.approved) throw new Error("浏览器操作未获批准");
             }
-            return { role: "tool", tool_call_id: call.id, content: JSON.stringify(await hostRequest(cachePath, "/browser/action", args)) };
+            const content = JSON.stringify(await hostRequest(cachePath, "/browser/action", args));
+            state.ok = true;
+            return { role: "tool", tool_call_id: call.id, content };
           } catch (e) { return { role: "tool", tool_call_id: call.id, content: String(e) }; }
         }
 
@@ -197,6 +205,7 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
         if (tool === VIDEO_TOOL_NAME) {
           if (!skillToolScope.mounted.has(tool)) return { role: "tool", tool_call_id: call.id, content: "当前未启用视频生成工具。" };
           const result = await generateVideo(call, context);
+          state.ok = result.ok;
           state.producedAny = true;
           return { role: "tool", tool_call_id: call.id, content: result.output };
         }
@@ -204,6 +213,7 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
         // 需求确认：成功时渲染一张待回答的卡片并标记本轮结束；参数不合法则让模型自行纠错
         if (tool === ASK_USER_TOOL_NAME) {
           const parsed = parseAskUser(call.function.arguments);
+          state.ok = parsed.ok;
           if (parsed.ok) {
             push({
               id: nextId("item"),
@@ -292,8 +302,15 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
                 childId,
                 subagentApprovalMirrors.get(threadId) ?? threadId,
               );
+              const stopProgress = observeSubagentProgress(childId, startedAt, (progress) => {
+                patch(itemId, (item) => item.type === "tool_call"
+                  ? { ...item, subagent: progress } : item);
+              });
               // 中断联动：父运行被停止时一并中止子会话，避免留下无人回收的后台运行
-              const abortChild = () => runSlot(childId).abort?.abort();
+              const abortChild = () => {
+                stopProgress();
+                runSlot(childId).abort?.abort();
+              };
               controller.signal.addEventListener("abort", abortChild, { once: true });
               if (controller.signal.aborted) abortChild();
               try {
@@ -301,6 +318,7 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
                   const request: AgentRequest = {
                     id: nextId("request"),
                     threadId: childId,
+                    treeBudget: context.treeBudget?.child(parsed.readOnly),
                     prompt: parsed.prompt,
                     attachments: [],
                     source: "user",
@@ -309,9 +327,11 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
                   };
                   enqueueRequest(request, "run", execute);
                 });
-                const reply = clipSubagentOutput(
-                  lastAssistantReply(useAppStore.getState().messages[childId] ?? []),
-                );
+                const messages = useAppStore.getState().messages[childId] ?? [];
+                const reply = clipSubagentOutput(outcome === 'failed'
+                  ? messages.filter(m => m.role === 'assistant').flatMap(m => m.items.flatMap(item =>
+                      item.type === 'text' || item.type === 'notice' ? [item.text] : [])).join('\n').slice(-SUBAGENT_OUTPUT_LIMIT)
+                  : lastAssistantReply(messages));
                 if (outcome === "success" && reply.length > 0) {
                   ok = true;
                   output = reply;
@@ -324,6 +344,7 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
                   output = "子代理未返回任何内容。";
                 }
               } finally {
+                stopProgress();
                 subagentApprovalMirrors.delete(childId);
                 controller.signal.removeEventListener("abort", abortChild);
               }
@@ -341,6 +362,7 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
                 }
               : item,
           );
+          state.ok = ok;
           return { role: "tool", tool_call_id: call.id, content: output };
         }
 
@@ -795,8 +817,12 @@ export async function runToolCall(call: ToolCall, context: ToolCallExecutionCont
         // 回灌给模型的文本 = 执行结果 + 该主机的执行限制。卡片只看 output（保持原样），
         // 模型历史回放取 result（见 buildHistory），所以限制词写进 result 就能跨轮次、
         // 跨重开会话持续生效，而不会把这段提示混进用户看到的命令输出里
-        const modelOutput =
-          sshGuardHint.length > 0 ? `${result.output}\n\n${sshGuardHint}` : result.output;
+        state.ok = result.ok;
+        const modelOutput = [
+          result.ok ? "" : "[工具执行失败]",
+          result.output,
+          sshGuardHint,
+        ].filter(Boolean).join("\n\n");
         if (!controller.signal.aborted) {
           patch(itemId, (item) =>
             item.type === "tool_call"

@@ -1,7 +1,20 @@
+import { fingerprint, gapTicket, savedTicket } from "../tasks/reload";
+import { isPermissionMode, permissionModeOption, restrictPermissionMode } from '../approval/permission';
+import { sessionWrites } from "../cache/sessionPersistence";
+import { CheckpointError, checkpointHistory, createCheckpoint, verifyCheckpoint, type RunCheckpoint } from "../tasks/runCheckpoint";
+import { createEstimator, requestBudget, outputAllowance, recoveryCeiling } from '../context/requestBudget';
+import { recoverRequest, limitToolResults } from '../context/recoverRequest';
+import { taskContext } from '../context/taskAnchor';
+import { boundedSummary } from '../context/boundedSummary';
+import { recordContext, consumeManualCompact } from '../context/diagnostics';
+import { requestRound, RoundFailure } from "./requestRound";
+import { createTreeBudget } from './treeBudget';
 import { LIVE_BROWSER_TOOL } from "../tools/liveBrowser";
+import { LOCAL_CHAT } from "../app/state/models";
+import { executeLocalChat } from "./localChat";
 import { SELECT_WORKSPACE_TOOL } from "../tasks/workspaces";
 import { memoryContext } from "../memories/store";
-import { taskKey, taskState, taskInstruction } from "../tasks/store";
+import { taskKey, taskState, taskInstruction, updatePlan } from "../tasks/store";
 import { TASK_TOOLS, PLAN_READ_TOOLS, filterTaskTools } from "../tasks/tools";
 
 import { prepareArtifactDir } from "../app/desktop/artifacts";
@@ -29,10 +42,7 @@ import { buildContextMessage } from "../context/attach";
 import {
   estimateChatMessageTokens,
   estimateChatMessagesTokens,
-  planConversationPrune,
   planFoldCount,
-  pruneConversationForEmergency,
-  requestContextSummary,
   truncateToolOutput,
 } from "../context/compact";
 import { buildProjectRulesMessage } from "../context/rules";
@@ -115,6 +125,7 @@ import { TRANSCRIBE_AUDIO_TOOL } from "../audio/protocol";
 import { selectTranscriptionModel } from "../audio/models";
 import { generateVideo, videoHistoryResult, videoForTurn } from "../video/generate";
 import { runToolCall } from "./agentToolCall";
+import { dispatchOrdered, reviewTools, ToolProgress } from './toolProgress';
 import { AgentExecutionResult, AgentExecutor, buildHistory, describeStopReason, hasProducedArtifact, persistRunSnapshot, runSlot, waitForAutomationApproval, waitForCommandApproval, awaitWithAbort, pushItemInto, createApprovalMirror, subagentApprovalMirrors } from "./useAgentRunShared";
 /** Agent 单轮执行器：组装上下文、调用模型并处理工具结果（开发者 Jan）。 */
 export function createAgentExecutor(
@@ -131,9 +142,55 @@ export function createAgentExecutor(
       const store = useAppStore.getState();
       // 会话绑定的 Agent：为空即普通会话，三个收口（模型 / 系统提示 / 工具集）都退回默认行为
       const thread = store.threads.find((item) => item.id === threadId) ?? null;
-      if (!thread || !store.sessionsRestored || store.sessionsRestoreError) return { outcome: "aborted", reason: "userInterrupted", message: "会话不可用" };
+      if (!thread || !store.sessionsRestored || store.sessionsRestoreError) return { outcome: "failed", reason: "clientInterrupted", message: "会话不可用" };
       const controller = runSlot(threadId).abort!;
-      const historyMessages = regenerateFrom ? prepareRegeneration(store.messages[threadId] ?? [], regenerateFrom).prefix : store.messages[threadId];
+      // 先分流再解析 Agent、网址附件、RAG、工具、摘要和网关；本地失败不能回退远程。
+      const active = runSlot(threadId).active;
+      const recovery = active?.recovery;
+      const restored = recovery?.checkpoint;
+      const progress = active?.reload?.progress;
+      const key = taskKey(store.cachePath, threadId);
+      const checkAnchor = () => {
+        const current = useAppStore.getState();
+        const live = current.threads.find((t) => t.id === threadId);
+        if (!live || current.cachePath !== active?.scope || controller.signal.aborted ||
+            !!recovery?.offline !== (current.model === LOCAL_CHAT) || (restored && recovery?.offline)) {
+          throw new CheckpointError("会话、目录或模型模式已改变，未恢复任务。");
+        }
+        if (restored) verifyCheckpoint(restored, current.messages[threadId] ?? [], live.projectId, live.agentId, effectiveWorkspacePath(current, threadId));
+        if (restored?.budget) {
+          const previous = restored.budget.permission;
+          const currentMode = permissionModeOf(threadId);
+          if (!isPermissionMode(previous)) throw new CheckpointError('断点权限档位无效，无法安全续跑。');
+          // 重启后临时授权会失效。手动续跑可使用更严格的现行档位，自动恢复仍要求完全一致。
+          if (previous !== currentMode && (active?.reload || restrictPermissionMode(currentMode, previous) !== currentMode)) {
+            throw new CheckpointError(`断点权限为「${permissionModeOption(previous).label}」，当前为「${permissionModeOption(currentMode).label}」。请使用原档位或更严格的权限手动继续。`);
+          }
+        }
+      };
+      if (recovery) {
+        try {
+          checkAnchor();
+          if (active?.reload) {
+            if (!active.scope || !restored || active.reload.hash !== await fingerprint(active.scope, active.id, threadId, prompt, restored)) {
+              throw new CheckpointError("任务环境已变化，未自动继续。");
+            }
+            checkAnchor();
+          }
+          if (restored?.plan && !taskState(key).plan.length) updatePlan(key, restored.plan);
+        } catch (e) {
+          const message = String(e);
+          store.showNotice(message);
+          return { outcome: "failed", reason: "checkpointError", message };
+        }
+      }
+      if (active?.localBinding || store.model === LOCAL_CHAT) {
+        return executeLocalChat({ thread, prompt, attachments, regenerateFrom, signal: controller.signal,
+          binding: active?.localBinding ?? store.localBinding, automation: active?.source === "automation",
+          persistFinish });
+      }
+      const historyMessages = restored ? store.messages[threadId].slice(0, -2)
+        : regenerateFrom ? prepareRegeneration(store.messages[threadId] ?? [], regenerateFrom).prefix : store.messages[threadId];
       const agent = selectAgentById(store, thread?.agentId ?? null);
       // Agent 指定了可用的对话模型时覆写，否则沿用会话当前连接。
       const requestedModel = agent?.model || store.modelConfig?.modelId || null;
@@ -148,7 +205,7 @@ export function createAgentExecutor(
       // 目录不存在时由 Rust 侧写入前建出来，这里只负责项目会话首次落盘时顺带补一行 `.gitignore`
       const artifactDir = effectiveArtifactDir(store, threadId);
       const gitignore = artifactGitignoreEntry(store, threadId);
-      if (artifactDir) {
+      if (artifactDir && !active?.treeBudget?.readOnly) {
         // 建目录 + 写 gitignore 都是幂等的，失败不影响本轮运行（最坏情况是产物没被忽略）
         void prepareArtifactDir(artifactDir, gitignore?.file, gitignore?.entry).catch(() => undefined);
       }
@@ -173,6 +230,8 @@ export function createAgentExecutor(
       // 子代理会话（由 run_subagent 派生）一律不挂 ask_user：委派出去的任务无人值守，
       // 需要确认时应由主代理在父会话层面提问，而不是把问题抛给一个没有用户在场的子会话。
       const isSubagentThread = Boolean(thread?.parentThreadId);
+      const treeBudget = active?.treeBudget ?? createTreeBudget(isSubagentThread);
+      const reviewOnly = treeBudget.readOnly;
       const askUserAllowed = !isSubagentThread && !hasProducedArtifact(store.messages[threadId], (id) => videoForTurn(store, id)?.phase === "done");
       // 子代理委派：只有在嵌套深度上限内才挂出 run_subagent，避免无限派生
       const subagentDepth = threadDepth(store.threads, threadId);
@@ -213,12 +272,10 @@ export function createAgentExecutor(
       const enabledTools = filterDisabledTools(store, availableTools);
       // 工具集收口：绑定 Agent 且声明了白名单时收敛工具表；空声明或未绑定则保持全量
       const toolFilter = resolveToolFilter(agent?.tools);
-      if (taskState(taskKey(cachePath, threadId)).mode === "plan") {
-        for (let i = availableTools.length - 1; i >= 0; i--) if (!PLAN_READ_TOOLS.has(availableTools[i].function.name)) availableTools.splice(i, 1);
-      }
-      const tools = toolFilter
-        ? enabledTools.filter((tool) => toolFilter(tool.function.name))
-        : enabledTools;
+      const tools = enabledTools.filter((tool) =>
+        (!reviewOnly || reviewTools.has(tool.function.name)) &&
+        (!toolFilter || toolFilter(tool.function.name)) &&
+        (taskState(key).mode !== "plan" || PLAN_READ_TOOLS.has(tool.function.name)));
       // 第 0 轮之外的工具表：收回 ask_user，迫使模型先推进任务而不是反复确认
       const followUpTools = tools.filter(
         (tool) => tool.function.name !== ASK_USER_TOOL_NAME,
@@ -229,6 +286,7 @@ export function createAgentExecutor(
       // 「我这边没有直接的检索工具」，再去委派一个工具表完全相同的子代理绕路。
       let skillToolScope: SkillToolScope;
       const invocation = parseSkillInvocation(prompt, enabledSkills);
+      let roundHint = '';
       const prepareConversation = createConversationPreparer((roundTools) => {
       const mountedNames = new Set(roundTools.map((tool) => tool.function.name));
       const mountedAny = (list: ChatTool[]) =>
@@ -244,6 +302,7 @@ export function createAgentExecutor(
       const toolHints = [
         // 清单放在最前：其余每条类别提示都只讲「这类工具怎么用」，先给模型划出「本轮到底有什么」的边界
         roundTools.length > 0 ? buildMountedToolsHint(roundTools) : "本轮没有可调用的工具，请根据已有信息给出结论，不要发起工具调用。",
+        roundHint,
         buildAskUserHint(mountedNames.has(ASK_USER_TOOL_NAME)),
         mountedAny([WRITE_FILE_TOOL]) ? buildWriteFileHint() : "",
         mountedAny([VIDEO_TOOL]) ? "用户要求生成短片时调用 generate_video，附一张图时自动使用其作为首帧。本轮图片 ID：" + JSON.stringify(attachments.filter((a) => a.kind === "image").map(({ id, name }) => ({ id, name }))) : "",
@@ -327,7 +386,7 @@ export function createAgentExecutor(
         thread?.contextCoveredCount ?? 0,
         historyMessages?.length ?? 0,
       );
-      let { history, boundaries } = buildHistory(
+      const { history, boundaries } = buildHistory(
         historyMessages,
         effectivePrompt,
         attachments,
@@ -362,8 +421,12 @@ export function createAgentExecutor(
         outcome: "running", tools: [],
       };
       let publishExecution = () => {};
+      let checkpointSaved = false;
+      let stopReport: ((reason: RunStopReason) => void) | undefined;
 /** 函数级说明（开发者 Jan）：执行 finish 的单一职责，并返回可供调用方继续处理的结果。 */
       const finish = (id: string, text: string, status: "done" | "aborted", reason: RunStopReason) => {
+        if (active?.interrupted && reason === "userInterrupted") reason = "clientInterrupted";
+        stopReport?.(reason);
         execution = finishExecution(execution, reason);
         publishExecution();
         persistFinish(id, text, status, reason);
@@ -379,12 +442,29 @@ export function createAgentExecutor(
       } });
       try {
       // 开始时间由调度槽位在入队执行时写入，同一会话内的多轮共用同一个起点
-      const startedAt = runSlot(threadId).startedAt || Date.now();
+      const saved = restored?.budget;
+      const startedAt = saved?.startedAt ?? progress?.startedAt ?? (runSlot(threadId).startedAt || Date.now());
       persistRunSnapshot(threadId, prompt, "running", startedAt);
       logCacheEvent("agent.run.start", threadId);
 
       controller.signal.throwIfAborted();
-      const messageId = store.startAssistantReply(threadId, prompt, attachments, regenerateFrom);
+      if (recovery) checkAnchor();
+      const messageId = restored?.messageId ?? store.startAssistantReply(threadId, prompt, attachments, regenerateFrom);
+      const messages = useAppStore.getState().messages[threadId];
+      const initialPlan = taskState(key).plan;
+      const snapshot: RunCheckpoint = restored ?? {
+        version: 1, userId: messages.at(-2)!.id, messageId, projectId: thread.projectId,
+        agentId: thread.agentId, workspace: workspacePath, calls: [],
+        plan: active?.implementPlan && initialPlan.length ? initialPlan : undefined,
+      } as const;
+      const checkpoint = createCheckpoint(active?.durable ? cachePath : null, active?.id ?? runId, snapshot);
+      if (progress) useAppStore.setState(state => ({ messages: { ...state.messages,
+        [threadId]: state.messages[threadId].map(m => m.id !== messageId ? m : { ...m,
+          items: m.items.filter(item => item.id !== progress.answerId && item.id !== progress.reasoningId),
+        }),
+      } }));
+      if (restored) pushItemInto(threadId, messageId, { id: nextId("item"), type: "notice", tone: "info",
+        text: `已从断点继续，保留 ${restored.calls.filter((c) => c.status === "returned").length} 项工具结果。` });
       const executionItemId = nextId("item");
       pushItemInto(threadId, messageId, { id: executionItemId, type: "execution_details", details: execution });
       publishExecution = () => {
@@ -408,11 +488,11 @@ export function createAgentExecutor(
       };
 
 /** 函数级说明（开发者 Jan）：执行 fail 的单一职责，并返回可供调用方继续处理的结果。 */
-      const fail = (detail: string): AgentExecutionResult => {
-        push({ id: nextId("item"), type: "text", text: detail, streaming: false });
-        finish(threadId, prompt, "done", "error");
-        logCacheEvent("agent.run.error", detail);
-        return { outcome: "failed", reason: "error", message: detail };
+      const fail = (detail: string, reason: RunStopReason = "error"): AgentExecutionResult => {
+        push({ id: nextId("item"), type: "notice", text: detail, tone: "warn" });
+        finish(threadId, prompt, "done", reason);
+        logCacheEvent("agent.run.error", `thread=${threadId} run=${runId} reason=${reason}`);
+        return { outcome: "failed", reason, message: detail };
       };
 
       try {
@@ -420,11 +500,13 @@ export function createAgentExecutor(
         const latest = useAppStore.getState();
         await saveStoredConversation(cachePath, toStoredConversation(latest.threads.find((t) => t.id === threadId) ?? thread, latest.messages[threadId] ?? []));
         controller.signal.throwIfAborted();
+        if (!/^\/video(?:\s|$)/.test(prompt.trim())) await checkpoint.save();
       } catch (error) {
         if (controller.signal.aborted) return { outcome: "aborted", reason: "userInterrupted", message: "" };
+        if (error instanceof CheckpointError) return fail(error.message, "checkpointError");
         return fail(`消息尚未保存，已暂停请求模型：${error instanceof Error ? error.message : String(error)}。请先重试保存。`);
       }
-      if (/^\/video(?:\s|$)/.test(prompt.trim())) {
+      if (!reviewOnly && /^\/video(?:\s|$)/.test(prompt.trim())) {
         if (!tools.some((tool) => tool.function.name === VIDEO_TOOL_NAME)) {
           return fail("视频生成未启用。请在桌面设置中选择视频生成模型，并检查工具页与当前 Agent 的工具权限。");
         }
@@ -463,83 +545,25 @@ export function createAgentExecutor(
       // 请求与用量记录统一用「模型标识」：`store.model` 只是本地条目的选择键，不是网关认识的模型名
       const model = config.modelId;
 
-      // 上下文自动压缩：估算总量超过阈值就把最旧的若干条消息折叠进滚动摘要（开发者 Jan）。
-      // 触发点放在请求循环之前：model / config / controller / push 都已就绪，摘要请求与本次
-      // 运行共用同一个中断信号——用户点停止，摘要请求也一并中止。阈值 0 表示关闭该功能。
+      const estimator = createEstimator();
       const compactThreshold = store.contextCompactThresholdTokens;
-      if (compactThreshold > 0) {
-        const totalTokens = estimateChatMessagesTokens(conversation);
-        // 保留预算取阈值的 60%：压缩后要给本轮回复与后续工具往返留余量，
-        // 避免压完正好贴着阈值、下一轮又立刻触发压缩
-        const fold =
-          totalTokens > compactThreshold
-            ? planFoldCount(
-                boundaries,
-                history.map(estimateChatMessageTokens),
-                Math.floor(compactThreshold * 0.6),
-              )
-            : 0;
-        if (fold > 0) {
-          try {
-            const summary = await requestContextSummary({
-              url: config.url,
-              key: config.key,
-              model,
-              previousSummary: summaryText,
-              folded: history.slice(0, boundaries[fold]),
-              signal: controller.signal,
-            });
-            if (summary.trim().length > 0) {
-              const nextCovered = coveredCount + fold;
-              useAppStore.getState().setThreadContextSummary(threadId, summary.trim(), nextCovered);
-              summaryText = summary.trim();
-              // 用新覆盖数重建上下文：被折叠的消息退出，摘要换成本次生成的版本
-              const rebuilt = buildHistory(
-                historyMessages,
-                effectivePrompt,
-                attachments,
-                nextCovered,
-                visionEnabled,
-                (id) => videoHistoryResult(store, id),
-              );
-              history = rebuilt.history;
-              boundaries = rebuilt.boundaries;
-              conversation = prepareConversation(assembleConversation(history), tools);
-              push({
-                id: nextId("item"),
-                type: "notice",
-                tone: "info",
-                text: `上下文超过压缩阈值（${compactThreshold} token），已自动压缩：最旧的 ${fold} 条消息折叠进摘要。`,
-              });
-              logCacheEvent(
-                "agent.context.compact",
-                `thread=${threadId} folded=${fold} covered=${nextCovered}`,
-              );
-            } else {
-              // 摘要为空按「无有效输出」处理：本轮照常不压缩发请求，不因此打断会话
-              logCacheEvent("agent.context.compact.skip", "摘要输出为空，跳过本次压缩");
-            }
-          } catch (error) {
-            if (controller.signal.aborted) {
-              finish(threadId, prompt, "aborted", "userInterrupted");
-              logCacheEvent("agent.run.aborted", threadId);
-              return { outcome: "aborted", reason: "userInterrupted", message: "" };
-            }
-            // 压缩失败不阻断本轮：照常发请求，真超了窗口由网关返回可读错误
-            logCacheEvent(
-              "agent.context.compact.error",
-              error instanceof Error ? error.message : String(error),
-            );
-          }
-        }
-      }
+      const connection = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+        new TextEncoder().encode(JSON.stringify([config.url, model]))))).join('.');
+      const sameModel = saved?.connection === connection;
+      const firstRound = saved?.round ?? progress?.round ?? 0;
+      let consumed = Math.max(saved?.tokens ?? 0, progress?.tokens ?? 0);
+      let ceiling = sameModel ? saved.ceiling : undefined;
+      let compactCount = saved?.compactCount ?? 0;
+      const goal = history.at(-1)!;
+      const { anchor, completed, continuation, foldLimit } = taskContext(history, boundaries, historyMessages ?? [], coveredCount);
+      const deadline = store.maxRunDurationSecs > 0 ? startedAt + store.maxRunDurationSecs * 1000 : Infinity;
 
+      if (restored) conversation.push(...checkpointHistory(restored));
       // 每轮的内容块 id 与开关状态；放在循环外以便异常时统一收尾
       let reasoningId = nextId("item");
       let answerId = nextId("item");
       let reasoningOpen = false;
       let answerOpen = false;
-      let producedAny = false;
       /**
        * 待回灌的截图。
        *
@@ -547,9 +571,14 @@ export function createAgentExecutor(
        * 而是攒在下一条请求的**用户侧**多模态片段上，复用与「用户粘贴图片」完全相同的通路。
        */
       const pendingImages: ChatContentPart[] = [];
+      let lastScreen: ChatMessage | undefined;
       const renderedCheckpoints = new Set<string>();
       /** 审批闸门的运行期接口：卡片渲染与等待复用本轮的 push / patch / 中断控制器 */
       const mirrorRootId = subagentApprovalMirrors.get(threadId) ?? null;
+      const toolController = new AbortController();
+      const stopTools = () => toolController.abort(controller.signal.reason);
+      controller.signal.addEventListener('abort', stopTools, { once: true });
+      const toolTimer = deadline - Date.now() <= 2_147_483_647 ? setTimeout(() => toolController.abort(), Math.max(0, deadline - Date.now())) : undefined;
       const approvalHost: ApprovalHost = {
         threadId,
         push,
@@ -561,22 +590,23 @@ export function createAgentExecutor(
           // 自动化来源没有人在场，等待必须带上限，否则 run 不结束、Rust 侧 in-flight 永不释放
           const runSource = runSlot(threadId).active?.source ?? "user";
           return runSource === "automation"
-            ? waitForAutomationApproval(itemId, controller.signal)
-            : waitForCommandApproval(itemId, controller.signal);
+            ? waitForAutomationApproval(itemId, toolController.signal)
+            : waitForCommandApproval(itemId, toolController.signal);
         },
       };
       /** 本轮是否已成功把追问抛给用户；为 true 时本轮立即结束 */
       let askPending = false;
-      /**
-       * 服务端返回的 token 用量累计。
-       *
-       * 一次运行可能因为工具调用产生多轮请求，每轮都会重发上下文，因此这里按轮累加而不是
-       * 只取最后一轮；服务端不返回用量时 `usageRounds` 保持 0，界面上就不展示，不做本地估算。
-       */
+      /** 主请求与摘要仅累计服务端回报；估算只用于控制运行预算。 */
       const runUsage = { promptTokens: 0, completionTokens: 0, reasoningTokens: 0, totalTokens: 0 };
       let usageRounds = 0;
-      const threadProjectId =
-        store.threads.find((item) => item.id === threadId)?.projectId ?? "";
+      const addUsage = (usage: import('../model/client').UsageInfo) => {
+        usageRounds++;
+        runUsage.promptTokens += usage.promptTokens;
+        runUsage.completionTokens += usage.completionTokens;
+        runUsage.reasoningTokens += usage.reasoningTokens;
+        runUsage.totalTokens += usage.totalTokens;
+      };
+      const threadProjectId = thread.projectId;
 
       /** 把本轮运行的用量推到会话里并落库；没有服务端数据时什么都不做 */
       const flushUsage = async () => {
@@ -606,27 +636,59 @@ export function createAgentExecutor(
 
       /** 执行一次工具调用，渲染工具卡片并把结果回填到上下文 */
       const executeToolCall = async (call: ToolCall): Promise<ChatMessage> => {
-        const state = { producedAny, askPending };
+        const state = { producedAny: false, askPending, ok: false };
+        if (reviewOnly && (!reviewTools.has(call.function.name.trim()) || !skillToolScope.mounted.has(call.function.name.trim()))) {
+          return { role: 'tool', tool_call_id: call.id, content: '只读审查不允许执行此工具。' };
+        }
         const result = await runToolCall(call, {
-          controller, startedAt, valid, push, state, canSpawnSubagent, threadId, threadProjectId, thread, execute,
+          controller: toolController, startedAt, valid, push, state, treeBudget, canSpawnSubagent, threadId, threadProjectId, thread, execute,
           messageId, attachments, patch, mcpBindings, cachePath, skillToolScope, artifactDir, config, store,
           approvalHost, workspacePath, renderedCheckpoints, sshHosts, pendingImages, runId, model,
           nextId,
         });
-        producedAny = state.producedAny;
+        outcomes.set(call, state.ok);
         askPending = state.askPending;
-        // 工具输出源头截断（对齐 Codex tool_output_token_limit 思路）：读大文件 / 大 diff 的
-        // 结果在进入对话之前就按上限留首尾，撑爆窗口的事后压缩远比源头截断昂贵。
-        // 只处理纯文本结果；占位失败文本等短内容原样通过，数组内容（截图回灌）不经此路。
-        if (typeof result.content === "string") {
-          return { ...result, content: truncateToolOutput(result.content) };
-        }
+        // 断点先保存原始结果，只有发给模型的副本受工具预算限制。
         return result;
       };
 
+      let planReminderSent = saved?.reminder ?? progress?.reminder ?? false;
+      const toolProgress = new ToolProgress();
+      const outcomes = new WeakMap<ToolCall, boolean>();
+      const ownsPlan = !!restored?.plan || active?.implementPlan;
+      const activePlan = () => {
+        const task = taskState(key);
+        if (task.mode === "plan" || !task.plan.length) return undefined;
+        return ownsPlan || task.plan !== initialPlan ? task.plan : undefined;
+      };
+      const dispatch = (calls: ToolCall[]) => dispatchOrdered(calls, async current => {
+        const [message] = await checkpoint.dispatch([current], (call) => {
+          if (!valid()) throw new CheckpointError("会话状态已变化，未执行工具。");
+          return awaitWithAbort(executeToolCall(call), toolController.signal);
+        }, controller.signal, () => ({ workspace: effectiveWorkspacePath(useAppStore.getState(), threadId), plan: activePlan() }), () => {
+          if (Date.now() >= deadline) throw new RoundFailure('timeBudget', '已达到运行时长上限，未派发剩余工具。');
+        });
+        return message;
+      });
+
+      const gap = gapTicket(runId, controller.signal);
+      /** 仅在断点写入成功之后交接；模型流和轮间共用同一套环境指纹。 */
+      const publishCheckpoint = async (partial?: { answerId: string; reasoningId: string }) => {
+        if (!isDesktopRuntime() || !cachePath || !active?.durable || active.source !== 'user' || thread.parentThreadId || !valid()) return;
+        try {
+          if (!partial || snapshot.budget?.round === 0) await sessionWrites(cachePath).flush();
+          const ticket = await savedTicket(cachePath, active.id, threadId, prompt, snapshot, config, partial);
+          await gap.register(ticket);
+          return ticket;
+        } catch (error) {
+          await gap.clear();
+          logCacheEvent('agent.reload.disabled', String(error));
+        }
+      };
       const maxToolRounds = store.maxToolRounds;
       const maxRunDurationSecs = store.maxRunDurationSecs;
       const maxRunTokens = store.maxRunTokens;
+      let limitMessage = '';
       const limits = { rounds: maxToolRounds, durationSecs: maxRunDurationSecs, tokens: maxRunTokens };
       /** 模型请求失败后的自动重试次数：0 表示关闭重试，失败立即终止任务 */
       const maxModelRetries = Math.max(0, Math.floor(store.modelRetryCount ?? 0));
@@ -634,7 +696,14 @@ export function createAgentExecutor(
       let stopReason: RunStopReason = "completed";
 
       try {
-        for (let round = 0; ; round += 1) {
+        for (let round = firstRound; ; round += 1) {
+          const available = Math.min(treeBudget.remainingRequests, treeBudget.maxRequests - round);
+          if (available <= 0) {
+            stopReason = 'maxRounds';
+            limitMessage = treeBudget.requestLimitMessage;
+            await checkpoint.save();
+            break;
+          }
           // 预算检查与 CLI 的 LoopPolicy 同构：时长 / token 用尽即停止本次运行并说明原因。
           // 旧版到第 4 轮就不再挂工具并静默记为成功，用户只看到会话莫名其妙停下。
           // 两个上限的 0 都表示不限，因此 0 时整条检查跳过，不能落成「立刻超预算」
@@ -642,110 +711,144 @@ export function createAgentExecutor(
             stopReason = "timeBudget";
             break;
           }
-          if (maxRunTokens !== null && runUsage.totalTokens >= maxRunTokens) {
+          if (maxRunTokens !== null && consumed >= maxRunTokens) {
             stopReason = "tokenBudget";
             break;
           }
-          // 达到轮数上限后不再提供工具，迫使模型给出最终结论；轮数不限时永远不进入强制结论轮
-          const lastRound = maxToolRounds > 0 && round >= maxToolRounds;
+          // 轮数与实际请求次数并不等价，重试、摘要和其他节点也会消耗请求。
+          const roundsLeft = maxToolRounds > 0 ? maxToolRounds - round : Infinity;
+          let lastRound = roundsLeft <= 0 || available === 1;
+          const finalHint = '这是最后一次请求。不要调用工具，直接总结已核实的结论、文件位置和未完成事项，明确哪些内容尚未验证。';
+          roundHint = lastRound ? finalHint : Math.min(roundsLeft, available - 1) <= 3
+            ? '剩余工具轮不超过 3 轮，请停止扩大搜索，只补关键证据，尽快提交结论。' : '';
           reasoningId = nextId("item");
           answerId = nextId("item");
           reasoningOpen = false;
           answerOpen = false;
           let roundText = "";
-          const roundTools = filterTaskTools(taskKey(cachePath, threadId), lastRound ? [] : round === 0 ? tools : followUpTools);
+          const roundTools = filterTaskTools(key, lastRound ? [] : round === 0 && !restored ? tools : followUpTools);
           conversation = prepareConversation(conversation, roundTools);
 
           // 上一轮若有截图，作为独立的用户侧消息带上：模型据此「看」到最新画面再决定下一步
           if (pendingImages.length > 0) {
-            conversation.push({
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: "以下是工具最新产出的画面（屏幕/网页截图、3D 视图或检测画框图），请根据画面判断当前状态并决定下一步操作。",
-                },
-                ...pendingImages,
-              ],
-            });
+            if (compactThreshold && lastScreen) conversation = conversation.filter(m => m !== lastScreen);
+            lastScreen = { role: 'user', content: [
+              { type: 'text', text: '以下是工具最新产出的画面，请根据画面判断当前状态并决定下一步操作。' }, ...pendingImages,
+            ] };
+            conversation.push(lastScreen);
             pendingImages.length = 0;
           }
 
-          // 每轮发送前的巡检压缩（对齐 Codex auto_compact_limit 思路）：运行开始时那段压缩
-          // 覆盖不到运行中追加的工具输出，超窗 400 往往就是它们撑出来的。这里按同一阈值做
-          // 就地「摘要 + 折叠」：先给将被丢弃的区间生成摘要（失败退化为无摘要折叠，不打断
-          // 运行），再按协议配对单元原地替换。轮 0 已由运行开始的压缩覆盖，不重复检查。
-          if (round > 0 && compactThreshold > 0) {
-            const totalTokens = estimateChatMessagesTokens(conversation);
-            if (totalTokens > compactThreshold) {
-              // 保留预算与运行开始保持同一口径：阈值的 60%
-              const keepBudget = Math.floor(compactThreshold * 0.6);
-              const plan = planConversationPrune(conversation, keepBudget);
-              if (plan) {
-                const folded = conversation.slice(plan.dropFrom, plan.dropUntil);
-                let midSummary = "";
-                try {
-                  midSummary = await requestContextSummary({
-                    url: config.url,
-                    key: config.key,
-                    model,
-                    previousSummary: summaryText,
-                    folded,
-                    signal: controller.signal,
-                  });
-                } catch (error) {
-                  if (controller.signal.aborted) {
-                    finish(threadId, prompt, "aborted", "userInterrupted");
-                    logCacheEvent("agent.run.aborted", threadId);
-                    return { outcome: "aborted", reason: "userInterrupted", message: "" };
-                  }
-                  // 摘要请求失败不阻断运行：退化为无摘要的紧急折叠
-                  logCacheEvent(
-                    "agent.context.compact.error",
-                    error instanceof Error ? error.message : String(error),
-                  );
-                }
-                const pruned = pruneConversationForEmergency(conversation, keepBudget, midSummary);
-                if (pruned > 0) {
-                  push({
-                    id: nextId("item"),
-                    type: "notice",
-                    tone: "info",
-                    text: `上下文逼近压缩阈值（${compactThreshold} token），已就地压缩：较早的 ${pruned} 条消息${midSummary.trim().length > 0 ? "折叠进摘要" : "被省略"}，本轮继续。`,
-                  });
-                  logCacheEvent(
-                    "agent.context.compact.midrun",
-                    `thread=${threadId} round=${round} pruned=${pruned}`,
-                  );
-                }
+          const prior = round === firstRound && sameModel ? saved : undefined;
+          const state: NonNullable<RunCheckpoint['budget']> = {
+            version: 1, round, startedAt, tokens: consumed, reminder: planReminderSent, connection,
+            permission: permissionModeOf(threadId), ceiling, attempted: prior?.attempted ?? 0, totalAttempts: prior?.totalAttempts,
+            rescues: prior?.rescues ?? 0, rejected: prior?.rejected, rejectedRaw: prior?.rejectedRaw, compactCount,
+          };
+          snapshot.budget = state;
+          const budget = requestBudget(config, compactThreshold, store.contextOutputReserveTokens, ceiling);
+          // 刷新后校准系数可能丢失，同时限制原始估算，不能把同一请求误判为缩小。
+          const hardLimit = Math.min(budget.limit, (state.rejected ?? Infinity) - 1, (state.rejectedRaw ?? Infinity) - 1);
+          let meter = estimator.round(roundTools, summaryText, knowledgeContext);
+          const measure = () => meter.measure(conversation).tokens;
+          const report = (kind: Parameters<typeof recordContext>[1]['kind'], before?: number, stage?: number, durationMs?: number, reason?: string) => {
+            const measured = meter.measure(conversation);
+            if (kind === 'compact') state.compactCount = ++compactCount;
+            if (kind === 'overflow') state.rejectedRaw = measured.raw;
+            const limitReason = reason !== 'contextLimit' ? undefined : !compactThreshold ? 'disabled'
+              : estimateChatMessageTokens({ role: 'user', content: effectivePrompt }) > hardLimit ? 'question'
+              : attachments.length && estimateChatMessageTokens(goal) > hardLimit ? 'attachment'
+              : meter.measure(conversation.filter(m => m.role === 'system')).tokens > hardLimit ? 'rules' : 'exhausted';
+            recordContext(threadId, { kind, ...budget, ...measured, before, stage, durationMs, reason, restored: !!restored,
+              roundId: `${messageId}:${round}`, usedTokens: consumed, checkpointSaved, limitReason }, cachePath);
+          };
+          stopReport = reason => report('stop', undefined, undefined, undefined, reason);
+          const shrink = (target: number, start: number, limit: number) => {
+            const before = measure();
+            for (let stage = start; stage <= 3; stage++) {
+              const candidate = conversation.slice();
+              const changed = anchor ? recoverRequest(candidate, meter.messageBudget(target), stage, anchor, completed) : 0;
+              const after = meter.measure(candidate).tokens;
+              if (!changed || !candidate.includes(goal) || after >= before || after > limit) continue;
+              conversation = candidate;
+              checkpoint.protectCompleted();
+              report('compact', before, stage);
+              return changed;
+            }
+            return 0;
+          };
+          const manual = consumeManualCompact(threadId, cachePath);
+          const trigger = Math.min(budget.threshold || Infinity, hardLimit);
+          const before = measure();
+          if (manual || (compactThreshold > 0 && before > trigger)) {
+            const target = Math.floor(Math.min(trigger, before) * 0.6);
+            const fold = round === 0 && !restored && !continuation
+              ? Math.min(foldLimit, 2 * Math.ceil(planFoldCount(boundaries, history.map(estimateChatMessageTokens), meter.messageBudget(target)) / 2)) : 0;
+            if (fold > 0) {
+              const start = Date.now();
+              const summary = await boundedSummary({
+                treeBudget,
+                url: config.url, key: config.key, model, previousSummary: summaryText,
+                folded: history.slice(0, boundaries[fold]), signal: controller.signal,
+                budget: Math.min(trigger, before), deadline, remaining: (maxRunTokens ?? Infinity) - consumed,
+                onUsage: addUsage,
+                onTokens: n => { consumed += n; state.tokens = consumed; },
+              });
+              controller.signal.throwIfAborted();
+              const live = useAppStore.getState();
+              const current = live.threads.find(t => t.id === threadId);
+              if (summary && current && current.contextSummary === thread.contextSummary &&
+                  current.contextCoveredCount === thread.contextCoveredCount && live.messages[threadId]?.at(-1)?.id === messageId &&
+                  historyMessages?.every((m, i) => live.messages[threadId][i] === m)) {
+                const previous = summaryText;
+                summaryText = summary;
+                const candidate = prepareConversation(assembleConversation(history.slice(boundaries[fold])), roundTools);
+                if (meter.measure(candidate).tokens < before) {
+                  conversation = candidate;
+                  meter = estimator.round(roundTools, summaryText, knowledgeContext);
+                  live.setThreadContextSummary(threadId, summary, coveredCount + fold);
+                  report('compact', before, 0, Date.now() - start);
+                } else summaryText = previous;
               }
             }
+            if (measure() > target) shrink(target, 1, hardLimit);
+            if (measure() < before || manual) push({ id: nextId('item'), type: 'notice', tone: 'info',
+              text: measure() < before ? `已精简上下文：约 ${before} → ${measure()} tokens。` : '没有可安全精简的内容。' });
           }
+          if (measure() > hardLimit) {
+            state.inputTokens = measure();
+            const detail = !compactThreshold ? '自动压缩已关闭。' : meter.measure([goal]).tokens > hardLimit
+              ? '当前问题、附件与工具定义已超出可用输入预算。' : '保留系统规则和任务进度后仍超出可用输入预算。';
+            throw new RoundFailure('contextLimit', detail + '请缩减附件、减少工具或切换更大窗口的模型。');
+          }
+          const initialSize = measure();
 
-          // 模型请求自动重试：网络抖动、网关瞬时 5xx 这类失败不直接终止任务，
-          // 按指数退避（1s → 2s → 4s…上限 8s）重新发起。用户主动停止（abort）不重试；
-          // 每次重试前把本轮已流出的半截内容原地清空，避免重拉后文本叠加重影。
-          const sleepWithAbort = (ms: number) =>
-            new Promise<void>((resolve, reject) => {
-              const onAbort = () => {
-                clearTimeout(timer);
-                reject(controller.signal.reason);
-              };
-              const timer = setTimeout(() => {
-                controller.signal.removeEventListener("abort", onAbort);
-                resolve();
-              }, ms);
-              controller.signal.addEventListener("abort", onAbort, { once: true });
-            });
-          const sendRound = () =>
-            streamChatCompletion({
+          const sendRound = async (signal: AbortSignal, treeOutputLimit: number) => {
+            // 预占当前请求后，重试或并发节点可能已耗尽余量。
+            if (!lastRound && treeBudget.remainingRequests === 0) {
+              lastRound = true;
+              roundHint = finalHint;
+              conversation = prepareConversation(conversation, []);
+              meter = estimator.round([], summaryText, knowledgeContext);
+            }
+            state.inputTokens = measure();
+            await checkpoint.save();
+            const reloadTicket = await publishCheckpoint({ answerId, reasoningId });
+            // 重试边界只包住模型请求，已经得到结果的工具不再调度。
+            controller.signal.throwIfAborted();
+            if (Date.now() >= deadline) throw new RoundFailure('timeBudget', '单次运行时长已耗尽。');
+            const maxTokens = outputAllowance(treeOutputLimit, (maxRunTokens ?? Infinity) - consumed, measure());
+            if (maxTokens === 0) throw new RoundFailure('tokenBudget', '剩余运行用量不足以发送本轮输入。');
+            report('request');
+            return streamChatCompletion({
+              reloadTicket, maxTokens,
               url: config.url,
               key: config.key,
               model,
               reasoningEffort: effortToReasoning(store.effort),
               messages: conversation,
               tools: lastRound ? undefined : roundTools,
-              signal: controller.signal,
+              signal,
               // 转储按轮创建：同一 runId 写进同一个文件，轮次记进每一行便于对齐
               trace: observeTrace(createModelTrace({ ...traceContext, round })),
               onDelta: ({ reasoning, content }) => {
@@ -754,7 +857,6 @@ export function createAgentExecutor(
                     reasoningOpen = true;
                     push({ id: reasoningId, type: "reasoning", text: "", done: false });
                   }
-                  producedAny = true;
                   patch(reasoningId, (item) =>
                     item.type === "reasoning" ? { ...item, text: item.text + reasoning } : item,
                   );
@@ -770,7 +872,6 @@ export function createAgentExecutor(
                     }
                     push({ id: answerId, type: "text", text: "", streaming: true });
                   }
-                  producedAny = true;
                   roundText += content;
                   patch(answerId, (item) =>
                     item.type === "text" ? { ...item, text: item.text + content } : item,
@@ -778,10 +879,7 @@ export function createAgentExecutor(
                 }
               },
             });
-          let result: Awaited<ReturnType<typeof sendRound>>;
-          let retryAttempt = 0;
-          /** 上下文超窗的就地精简次数：给上限防止「精简 → 仍超 → 再精简」无限循环 */
-          let contextRescues = 0;
+          };
           /** 清空本轮已流出的半截内容：重试 / 精简重发前都要做，避免文本重影 */
           const clearPartialRound = () => {
             if (reasoningOpen) {
@@ -796,53 +894,33 @@ export function createAgentExecutor(
             }
             roundText = "";
           };
-          for (;;) {
-            try {
-              result = await sendRound();
-              break;
-            } catch (error) {
-              if (controller.signal.aborted) throw error;
-              const detail = error instanceof Error ? error.message : String(error);
-              // 上下文超窗是确定性错误，盲重试永远不会成功：先就地精简再重发。
-              // 精简不消耗普通重试次数，但本身有上限；压缩功能关闭时没有预算可用，直接落失败。
-              const contextBlown = /context_length_exceeded|exceeds the context|context window/i.test(detail);
-              if (contextBlown && compactThreshold > 0 && contextRescues < 2) {
-                contextRescues += 1;
-                const pruned = pruneConversationForEmergency(
-                  conversation,
-                  Math.floor(compactThreshold * 0.6),
-                );
-                if (pruned > 0) {
-                  push({
-                    id: nextId("item"),
-                    type: "notice",
-                    tone: "warn",
-                    text: `上下文超出模型窗口，已就地精简：省略更早的 ${pruned} 条消息，正在重试。`,
-                  });
-                  clearPartialRound();
-                  continue;
-                }
-              }
-              if (retryAttempt >= maxModelRetries) throw error;
-              retryAttempt += 1;
-              push({
-                id: nextId("item"),
-                type: "notice",
-                tone: "warn",
-                text: `模型请求失败，自动重试（第 ${retryAttempt}/${maxModelRetries} 次）：${detail}`,
-              });
-              clearPartialRound();
-              await sleepWithAbort(Math.min(1000 * 2 ** (retryAttempt - 1), 8000));
-            }
-          }
+          const result = await requestRound({
+            send: sendRound, treeBudget, outputReserve: budget.output, text: () => roundText, clear: clearPartialRound,
+            signal: controller.signal, retries: maxModelRetries,
+            deadline, state, measure, onOverflow: () => report('overflow'),
+            onRetry: async () => {
+              await checkpoint.save();
+              await publishCheckpoint({ answerId, reasoningId });
+            },
+            warn: (text) => push({ id: nextId("item"), type: "notice", tone: "warn", text }),
+            prune: stage => compactThreshold > 0 ? shrink(
+              stage === 3 ? hardLimit : Math.min(hardLimit, Math.floor(initialSize * (stage === 1 ? 0.7 : 0.45))),
+              stage, hardLimit) : 0,
+          });
 
+          // 收到完整回复后撤销旧票，工具发出到结果持久化之间不允许自动恢复。
+          await gap.clear();
           closeBlocks();
+          const sent = meter.measure(conversation);
+          consumed += result.usage?.totalTokens || sent.tokens + estimateChatMessageTokens({ role: 'assistant', content: roundText, tool_calls: result.toolCalls });
+          if (state.rescues) {
+            ceiling = recoveryCeiling(sent.tokens, state.rejected, ceiling);
+            report('recovered');
+          }
+          snapshot.budget = { ...state, round: round + 1, tokens: consumed, attempted: 0, totalAttempts: 0, rescues: 0, rejected: undefined, rejectedRaw: undefined, ceiling };
           if (result.usage) {
-            usageRounds += 1;
-            runUsage.promptTokens += result.usage.promptTokens;
-            runUsage.completionTokens += result.usage.completionTokens;
-            runUsage.reasoningTokens += result.usage.reasoningTokens;
-            runUsage.totalTokens += result.usage.totalTokens;
+            estimator.calibrate(sent.raw, result.usage.promptTokens);
+            addUsage(result.usage);
           }
           if (controller.signal.aborted) {
             finish(threadId, prompt, "aborted", "userInterrupted");
@@ -850,11 +928,35 @@ export function createAgentExecutor(
             return { outcome: "aborted", reason: "userInterrupted", message: "" };
           }
           // 进入强制结论轮说明模型一路都还在要工具：这次运行是被轮数上限截停的
+          if (result.toolCalls.length && maxRunTokens !== null && consumed >= maxRunTokens) {
+            await checkpoint.save();
+            stopReason = 'tokenBudget';
+            break;
+          }
           if (lastRound) {
+            if (roundsLeft > 0) limitMessage = treeBudget.requestLimitMessage;
             stopReason = "maxRounds";
             break;
           }
-          if (result.toolCalls.length === 0) break;
+          if (result.toolCalls.length === 0) {
+            const remaining = activePlan()?.filter((step) => step.status !== "completed").length ?? 0;
+            if (!remaining) break;
+            // 仅检查这次执行接手的计划，最多提醒一次，仍受原轮数、时长和用量预算限制。
+            if (planReminderSent || !roundTools.some((t) => t.function.name === "update_plan") ||
+                (maxToolRounds > 0 && round + 1 >= maxToolRounds)) {
+              return fail(`本次计划还有 ${remaining} 步未完成，任务未标记为成功。请核对进度或处理阻塞原因。`, "unfinishedPlan");
+            }
+            planReminderSent = true;
+            snapshot.budget.reminder = true;
+            await checkpoint.save();
+            await publishCheckpoint();
+            patch(answerId, (item) => ({ id: item.id, type: "notice", tone: "info",
+              text: `计划还有 ${remaining} 步未完成，正在核对进度。` }));
+            conversation.push({ role: "assistant", content: roundText }, {
+              role: "user", content: "本次执行计划尚未完成。仅在原授权范围内继续未完成的步骤，核实后再用 update_plan 更新真实进度。不要重复已完成的操作。若有阻塞、缺少授权或需要用户输入，请说明原因并停止，不能虚报完成。",
+            });
+            continue;
+          }
 
           // 需求确认优先：本轮若包含 ask_user，只处理追问、同轮其他工具一律不执行；
           // 追问成功后本轮立即结束，等用户回答后再开启新一轮（回答会作为新的用户消息进来）
@@ -862,7 +964,7 @@ export function createAgentExecutor(
             (call) => call.function.name.trim() === ASK_USER_TOOL_NAME,
           );
           if (askCall) {
-            const answer = await executeToolCall(askCall);
+            const [answer] = await dispatch([askCall]);
             if (askPending) break;
             // 追问参数不合法：不结束本轮，把可读错误回填给模型让它自行纠错
             conversation.push({
@@ -871,6 +973,7 @@ export function createAgentExecutor(
               tool_calls: [askCall],
             });
             conversation.push(answer);
+            await publishCheckpoint();
             if (controller.signal.aborted) {
               finish(threadId, prompt, "aborted", "userInterrupted");
               logCacheEvent("agent.run.aborted", threadId);
@@ -885,11 +988,23 @@ export function createAgentExecutor(
             content: roundText.length > 0 ? roundText : null,
             tool_calls: result.toolCalls,
           });
-          for (const call of result.toolCalls) {
-            // 与中断赛跑：工具调用发出去就不一定收得回（run_shell / MCP / 浏览器操作只能等它回来），
-            // 用户点停止时必须立刻收尾，不能被一条慢命令或挂死的调用钉在「运行中」
-            conversation.push(await awaitWithAbort(executeToolCall(call), controller.signal));
+          const returned = (await dispatch(result.toolCalls)).map(m => typeof m.content === 'string'
+            ? { ...m, content: truncateToolOutput(m.content) } : m);
+          returned.forEach((message, index) => {
+            const call = result.toolCalls[index];
+            toolProgress.record(call, outcomes.get(call) === true, String(message.content));
+          });
+          if (compactThreshold && budget.threshold) {
+            const remaining = meter.messageBudget(budget.threshold) - estimateChatMessagesTokens(conversation);
+            limitToolResults(returned, Math.max(128, remaining));
           }
+          conversation.push(...returned);
+          if (toolProgress.reason && !controller.signal.aborted) {
+            stopReason = toolProgress.failed ? 'toolError' : 'stalled';
+            await checkpoint.save();
+            break;
+          }
+          await publishCheckpoint();
           if (controller.signal.aborted) {
             finish(threadId, prompt, "aborted", "userInterrupted");
             logCacheEvent("agent.run.aborted", threadId);
@@ -899,16 +1014,15 @@ export function createAgentExecutor(
 
         // 被上限截停：明确记一条提示并把本次运行记为失败，而不是当作成功静默收尾
         if (stopReason !== "completed") {
-          const message = describeStopReason(stopReason, limits);
+          const message = limitMessage || toolProgress.reason || describeStopReason(stopReason, limits);
+          const partial = toolProgress.summary();
+          if (partial) push({ id: nextId('item'), type: 'text', text: `任务未完成，已保留阶段结果：\n${partial}`, streaming: false });
           push({ id: nextId("item"), type: "notice", tone: "warn", text: message });
           finish(threadId, prompt, "done", stopReason);
           logCacheEvent("agent.run.stopped", `${stopReason}: ${message}`);
           return { outcome: "failed", reason: stopReason, message };
         }
 
-        if (!producedAny) {
-          return fail("模型没有返回任何内容，请重试。");
-        }
         finish(threadId, prompt, "done", "completed");
         logCacheEvent("agent.run.done", threadId);
         return { outcome: "success", reason: "completed", message: "" };
@@ -919,16 +1033,23 @@ export function createAgentExecutor(
           logCacheEvent("agent.run.aborted", threadId);
           return { outcome: "aborted", reason: "userInterrupted", message: "" };
         }
-        const detail = error instanceof Error ? error.message : String(error);
-        // 上下文超窗走到这里说明精简也救不回来（或压缩功能被关闭）：给出可操作的指引而不是裸报错
-        if (/context_length_exceeded|exceeds the context|context window/i.test(detail)) {
-          return fail(
-            "上下文超出模型窗口，自动精简后仍放不下：最近一轮的工具输出可能过大。可调低「设置 → 运行 → 压缩阈值」让它更早压缩，或为本任务换用上下文更大的模型。",
-          );
+        if (error instanceof RoundFailure && error.reason === 'contextLimit') {
+          try { await checkpoint.save(); } catch { return fail('上下文超限且断点保存失败，请先核对任务进度。', 'checkpointError'); }
+          checkpointSaved = !!(active?.durable && cachePath);
+          return fail(error.message + (checkpointSaved ? '任务断点已保存。' : '本轮没有持久化断点。'), error.reason);
         }
-        const retried = maxModelRetries > 0 ? `（已自动重试 ${maxModelRetries} 次仍失败）` : "（自动重试已关闭，可在设置 → 运行中开启）";
-        return fail(`模型请求失败${retried}：${detail}`);
+        if (error instanceof RoundFailure) {
+          const partial = toolProgress.summary();
+          if (partial) push({ id: nextId('item'), type: 'text', text: `任务未完成，已保留阶段结果：\n${partial}`, streaming: false });
+          return fail(error.message, error.reason);
+        }
+        if (error instanceof CheckpointError) return fail(error.message, "checkpointError");
+        if (checkpoint.uncertain()) return fail("工具已发出，结果未知。请核对操作是否已生效，再决定是否继续。", "toolUncertain");
+        return fail(`执行失败：${error instanceof Error ? error.message : String(error)}`, "toolError");
       } finally {
+        clearTimeout(toolTimer);
+        await gap.close();
+        controller.signal.removeEventListener('abort', stopTools);
         // 中断与失败也照常结算：已完成的服务端轮次是真实消耗，统计不能吞掉
         await flushUsage().catch(() => {});
         const slot = runSlot(threadId);

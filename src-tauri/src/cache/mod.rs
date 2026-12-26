@@ -9,6 +9,7 @@ mod artifacts;
 mod base64;
 mod commands;
 mod layout;
+pub(crate) mod journal;
 
 pub(crate) use artifacts::artifact_path;
 pub(crate) use base64::base64_encode;

@@ -1,32 +1,110 @@
 import { readCacheOptional, writeCacheAtomic } from "../app/desktop/cache";
-import type { MessageAttachment } from "../app/types";
-export interface DurableRequest { id: string; threadId: string; prompt: string; attachments: MessageAttachment[]; createdAt: number; status: "queued" | "running" | "success" | "failed" | "aborted" | "recovered" }
-const queues = new Map<string, Promise<unknown>>();
-const FILE = "tasks/run-journal.json";
-/** Read accepted requests without treating corruption as an empty journal. */
-export async function readJournal(scope: string): Promise<DurableRequest[]> {
-  const body = await readCacheOptional(scope, FILE); if (!body) return [];
-  const parsed: unknown = JSON.parse(body);
-  if (!Array.isArray(parsed)) throw new Error("任务日志已损坏，请保留文件并检查");
-  return parsed.filter((r): r is DurableRequest => r && typeof r.id === "string" && typeof r.threadId === "string" && typeof r.prompt === "string" && Array.isArray(r.attachments));
+import type { MessageAttachment, RunStopReason } from "../app/types";
+import type { RunCheckpoint } from "./runCheckpoint";
+import { isDesktopRuntime } from '../app/desktop/runtime';
+
+export interface DurableRequest {
+  offline?: boolean;
+  id: string;
+  threadId: string;
+  prompt: string;
+  attachments: MessageAttachment[];
+  createdAt: number;
+  updatedAt?: number;
+  status: "queued" | "running" | "success" | "failed" | "aborted" | "recovered";
+  stopReason?: RunStopReason;
+  checkpoint?: RunCheckpoint;
+  revision?: number;
+  source?: "user" | "automation";
+  stops?: { at: number; reason: RunStopReason }[];
 }
-/** Serialize atomic writes per cache and retain every unfinished request. */
-export function journalUpdate(scope: string | null, id: string, patch: Partial<DurableRequest>): Promise<void> {
+const queues = new Map<string, Promise<void>>();
+export async function flushJournal() {
+  const writes = [...queues.values()];
+  await Promise.all(writes);
+  if ([...queues.values()].some(p => !writes.includes(p))) await flushJournal();
+}
+const FILE = "tasks/run-journal.json";
+const listeners = new Set<(scope: string) => void>();
+export function onJournalChange(listener: (scope: string) => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+export function isPending(record: DurableRequest) {
+  return record.status === "running" || record.status === "queued" ||
+    (record.status === "failed" && !!record.checkpoint);
+}
+
+/** Do not overwrite the rest of a journal after a partial/corrupt read. */
+export async function readJournal(scope: string): Promise<DurableRequest[]> {
+  return readRecords(scope);
+}
+
+/** 桌面端按任务或会话从原子日志中投影，避免每次断点都传回整份历史。 */
+async function readRecords(scope: string, id?: string, pendingOnly = false, threadId?: string): Promise<DurableRequest[]> {
+  let records: unknown;
+  if (isDesktopRuntime()) {
+    const { readDesktopJournal } = await import('./journalRead');
+    records = await readDesktopJournal({ path: scope, id, pendingOnly, threadId });
+  } else {
+    const body = await readCacheOptional(scope, FILE);
+    if (body == null) return [];
+    records = JSON.parse(body);
+  }
+  const ids = new Set<string>();
+  if (!Array.isArray(records) || records.some((r) => {
+    if (!r || typeof r.id !== "string" || ids.has(r.id) || typeof r.threadId !== "string" ||
+        typeof r.prompt !== "string" || !Array.isArray(r.attachments) ||
+        !["queued", "running", "success", "failed", "aborted", "recovered"].includes(r.status)) return true;
+    ids.add(r.id);
+    return false;
+  })) throw new Error("任务日志已损坏，请保留文件并检查");
+  return records;
+}
+
+/** Compare revisions inside the same serialized write as the claim, never trusting a stale panel. */
+export function journalUpdate(scope: string | null, id: string, patch: Partial<DurableRequest>, expected?: number, beforeCommit?: () => Promise<void>): Promise<void> {
   if (!scope) return Promise.resolve();
   const task = (queues.get(scope) ?? Promise.resolve()).catch(() => {}).then(async () => {
-    const records = await readJournal(scope); const old = records.find((r) => r.id === id);
-    const record = { ...old, ...patch, id } as DurableRequest;
-    if (!["queued", "running"].includes(record.status)) record.attachments = [];
-    if (!record.threadId) return;
-    const all = [...records.filter((r) => r.id !== id), record];
-    // Never discard unfinished work to enforce a history size limit.
-    const pending = all.filter((r) => r.status === "queued" || r.status === "running");
-    const settled = all.filter((r) => r.status !== "queued" && r.status !== "running").slice(-200);
-    await writeCacheAtomic(scope, FILE, JSON.stringify([...settled, ...pending]));
+    await beforeCommit?.();
+    const records = await readRecords(scope, id);
+    const old = records.find((r) => r.id === id);
+    if (expected !== undefined && (!old || !isPending(old) || (old.revision ?? 0) !== expected)) {
+      throw new Error("任务状态已变化，请刷新后重试。");
+    }
+    const now = Date.now();
+    const record = { ...old, ...patch, id, revision: (old?.revision ?? 0) + 1, updatedAt: now } as DurableRequest;
+    if (!record.threadId) {
+      if (patch.checkpoint) throw new Error('任务记录不存在，断点未写入。');
+      return;
+    }
+    if (patch.stopReason && patch.stopReason !== "completed") {
+      record.stops = [...(old?.stops ?? []), { at: now, reason: patch.stopReason }].slice(-50);
+    }
+    if (!isPending(record)) {
+      record.attachments = [];
+      delete record.checkpoint;
+    }
+    if (isDesktopRuntime()) {
+      const { invokeWithUpload } = await import('../app/desktop/ipcUpload');
+      await invokeWithUpload<void>('journal_replace', { path: scope, expected: old ? old.revision ?? 0 : null }, 'contents', JSON.stringify(record));
+    } else {
+      const all = [...records.filter((r) => r.id !== id), record];
+      const pending = all.filter(isPending);
+      const settled = all.filter((r) => !isPending(r)).slice(-200);
+      await writeCacheAtomic(scope, FILE, JSON.stringify([...settled, ...pending]));
+    }
+    if (patch.status && (patch.status !== "running" || expected !== undefined)) {
+      for (const listener of listeners) listener(scope);
+    }
   });
-  queues.set(scope, task); return task;
+  queues.set(scope, task);
+  return task;
 }
-/** Wait for accepted writes before listing requests eligible for recovery. */
-export async function pendingRequests(scope: string): Promise<DurableRequest[]> {
-  await queues.get(scope); return (await readJournal(scope)).filter((r) => r.status === "running" || r.status === "queued");
+
+/** A failed write must not hide the last durable, possibly in-flight checkpoint. */
+export async function pendingRequests(scope: string, threadId?: string, id?: string): Promise<DurableRequest[]> {
+  await queues.get(scope)?.catch(() => {});
+  return (await readRecords(scope, id, true, threadId)).filter(record => isPending(record) &&
+    (id === undefined || record.id === id) && (threadId === undefined || record.threadId === threadId));
 }

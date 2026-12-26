@@ -3,6 +3,10 @@ import { resolveSupportsImages } from "../../model/visionCapability";
 import { supportsChat, type SpecializedModelSelection } from "../../model/chatCapability";
 import { connectionFromModel } from "../storeSelectors";
 import { type RemoteModel, type ModelOption } from "../types";
+import type { LocalBinding } from "../desktop/localLlm";
+
+/** 保留的客户端路由键，不是可提交到网关的模型 code。 */
+export const LOCAL_CHAT = "octopuses:offline-llm";
 
 /** 将远程模型转换为界面选项，集中处理展示名和视觉能力（开发者 Jan）。 */
 function toModelOption(model: RemoteModel, manualImageInput: boolean): ModelOption {
@@ -25,14 +29,21 @@ export function applyLoadedModels(
   models: RemoteModel[],
   currentCode: string,
   manualImageInput: boolean,
-  specializedModels: SpecializedModelSelection,
+  specializedModels: SpecializedModelSelection & { localBinding?: LocalBinding | null },
 ) {
-  const chatModels = models.filter((model) => supportsChat(model, specializedModels));
-  const selected = chatModels.find((model) => model.code === currentCode) ?? chatModels[0];
+  const binding = specializedModels.localBinding;
+  const chatModels = models.filter((model) => model.code !== LOCAL_CHAT && supportsChat(model, specializedModels));
+  const options = chatModels.map((model) => toModelOption(model, manualImageInput));
+  if (binding) {
+    options.push({ id: LOCAL_CHAT, label: "本机 llm · 单轮",
+      description: `${binding.model.path} · 仅当前文本，不使用工具或检索`, supportsImages: false });
+  }
+  const offline = !!binding && (currentCode === LOCAL_CHAT || !chatModels.length);
+  const selected = offline ? null : chatModels.find((model) => model.code === currentCode) ?? chatModels[0];
   return {
     remoteModels: models,
-    modelOptions: chatModels.map((model) => toModelOption(model, manualImageInput)),
-    model: selected?.code ?? "",
+    modelOptions: options,
+    model: offline ? LOCAL_CHAT : selected?.code ?? "",
     modelConfig: selected ? connectionFromModel(selected, manualImageInput) : null,
   };
 }
@@ -45,6 +56,7 @@ export function applyLoadedModels(
  */
 export const CLEARED_MODELS = {
   remoteModels: [],
+  localBinding: null,
   modelOptions: [],
   model: "",
   modelConfig: null,

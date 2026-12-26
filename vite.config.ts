@@ -7,6 +7,8 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [react()],
+  // 桌面端只有这个入口；不能把产物或独立站点中的 HTML 也当作依赖扫描入口。
+  optimizeDeps: { entries: ["index.html"] },
 
   resolve: {
     // onnxruntime-web 默认入口会把带 jsep（WebGPU）的 wasm 内联成构建资产，
@@ -39,8 +41,8 @@ export default defineConfig(() => ({
         }
       : undefined,
     watch: {
-      // 3. tell Vite to ignore watching `src-tauri`
-      ignored: ["**/src-tauri/**"],
+      // 产物、附件和官网有自己的生命周期，桌面应用仍保留源码 HMR。
+      ignored: ["**/src-tauri/**", "**/output/**", "**/outputs/**", "**/.uploads/**", "**/website/**"],
     },
   },
 }));

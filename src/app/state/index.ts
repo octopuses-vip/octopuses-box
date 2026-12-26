@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { STORE_PERSIST_KEY } from "../persist";
 import type { AppStore } from "../storeTypes";
-import { migratePersistedState, selectPersistedState, STORE_PERSIST_VERSION } from "./persistence";
+import { migratePersistedState, restorePreferences, selectPersistedState, STORE_PERSIST_VERSION } from "./persistence";
 import { createAccountSlice } from "./slices/account";
 import { createUpdatesSlice } from "./slices/updates";
 import { createPreferencesSlice } from "./slices/preferences";
@@ -51,6 +51,7 @@ export const useAppStore = create<AppStore>()(
       name: STORE_PERSIST_KEY,
       version: STORE_PERSIST_VERSION,
       migrate: migratePersistedState,
+      merge: restorePreferences,
       partialize: selectPersistedState,
     },
   ),

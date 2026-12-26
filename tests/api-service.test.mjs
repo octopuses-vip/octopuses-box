@@ -112,7 +112,7 @@ async function setup(t, { holdChat = false, holdVideo = false, concurrency = 2, 
         return json(res, { text: '一段测试录音。' });
       }
       if (req.url === '/v1/images/generations') {
-        assert.deepEqual(JSON.parse(await requestBytes(req)), { model: 'image-1', prompt: '海边', n: 1 });
+        assert.deepEqual(JSON.parse(await requestBytes(req)), { model: 'image-1', prompt: '海边', n: 1, response_format: 'b64_json' });
         return json(res, { data: [{ b64_json: png.toString('base64') }] });
       }
       if (req.url === '/v1/videos' && req.method === 'POST') {

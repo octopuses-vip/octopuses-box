@@ -68,7 +68,7 @@ test("图片工具使用独立模型的地址、密钥与模型名，模型下�
         assert.equal(request.method, "POST");
         assert.equal(request.url, image.baseUrl + "/images/generations");
         assert.equal(request.key, image.apiKey);
-        assert.deepEqual(JSON.parse(request.body), { model: image.code, prompt: "一只猫", n: 1, size: "1536x1024" });
+        assert.deepEqual(JSON.parse(request.body), { model: image.code, prompt: "一只猫", n: 1, size: "1536x1024", response_format: "b64_json" });
         return { status: 200, body: '{"data":[{"b64_json":"YWJj"}]}' };
       }
       assert.equal(cmd, "artifact_write_bytes");
@@ -117,5 +117,33 @@ test("未配置图片模型仍沿用对话服务自动探测，选定模型请�
     assert.match(failed.output, /403/);
     assert.equal(calls.length, 3);
     assert.equal(calls[2], "POST " + chat.baseUrl + "/images/generations");
+  } finally { clearMocks(); globalThis.window = oldWindow; }
+});
+
+test("上游只回 url 时下载远程图片转 base64 落盘", async () => {
+  const oldWindow = globalThis.window;
+  globalThis.window = { crypto: globalThis.crypto } as Window & typeof globalThis;
+  try {
+    mockIPC((cmd, raw) => {
+      const request = raw as Record<string, string>;
+      if (cmd === "model_fetch") {
+        assert.equal(JSON.parse(request.body).response_format, "b64_json");
+        return { status: 200, body: '{"data":[{"url":"https://cdn.example/cat.png"}]}' };
+      }
+      if (cmd === "model_fetch_base64") {
+        assert.equal(request.url, "https://cdn.example/cat.png");
+        assert.equal(request.key, image.apiKey);
+        return { status: 200, body: "YWJj", aborted: false };
+      }
+      if (cmd === "artifact_write_bytes") {
+        assert.equal(request.data, "YWJj");
+        return { bytes: 3 };
+      }
+      assert.fail(`Unexpected command: ${cmd}`);
+    });
+    const result = await runGenerateImageTool(
+      "/artifacts", connectionFromModel(image, false), args, undefined, image.code);
+    assert(result.ok);
+    assert.match(result.output, /已生成 cat.png/);
   } finally { clearMocks(); globalThis.window = oldWindow; }
 });

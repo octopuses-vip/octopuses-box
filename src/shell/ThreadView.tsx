@@ -2,6 +2,7 @@ import { setGoal, taskKey, useTaskStore } from "../tasks/store";
 import { useCallback, useEffect, useState } from "react";
 
 import { useAppStore } from "../app/state";
+import { LOCAL_CHAT } from "../app/state/models";
 import type { Message, MessageAttachment } from "../app/types";
 import { Icon } from "../components/Icon";
 import { ConversationStream } from "../conversation/ConversationStream";
@@ -69,6 +70,10 @@ export function ThreadView() {
       mode: AgentSubmitMode = "run",
     ) => {
       setPrompt("");
+      if (useAppStore.getState().model === LOCAL_CHAT) {
+        void run(activeThreadId, value, attachments, { mode });
+        return;
+      }
       const key = taskKey(useAppStore.getState().cachePath, activeThreadId);
       if (/^\/goal\s+/.test(value)) { setGoal(key, value.replace(/^\/goal\s+/, "")); return; }
       if (/^\/plan(?:\s|$)/.test(value)) { useTaskStore.getState().patch(key, { mode: "plan" }); value = value.replace(/^\/plan\s*/, "") || "请调查当前项目并制定实施计划。"; }

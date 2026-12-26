@@ -19,6 +19,10 @@ export interface ModelConnection {
   supportsImages: boolean;
   /** 视觉模型 id；后台未下发时为空串 */
   visionModelId: string;
+  /** 模型总上下文窗口（token）；后台未下发或用户未配置时缺省 */
+  contextWindowTokens?: number;
+  /** 模型最大输入 token；缺省时按窗口减输出预留推算 */
+  maxInputTokens?: number;
 }
 
 /** 登录接口下发的用户信息 */

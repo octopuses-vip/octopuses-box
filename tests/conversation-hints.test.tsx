@@ -5,6 +5,7 @@ import { buildAskUserHint, ASK_USER_TOOL } from "../src/tools/askUser";
 import { buildMountedToolsHint } from "../src/tools/catalog";
 import { buildBoundSkillsHint, buildSkillHint, buildSkillInstruction, buildSkillToolWarning } from "../src/skills/invoke";
 import { buildSshToolsHint } from "../src/tools/ssh";
+import { buildWorkspaceToolsHint } from "../src/tools/workspace";
 import { READ_SKILL_TOOL } from "../src/skills/tool";
 import type { ChatMessage } from "../src/model/client";
 import type { SkillItem, SshHost } from "../src/app/types";
@@ -32,6 +33,13 @@ test("首轮追问提示在后续轮和无工具结论轮被替换，静态规�
   assert.deepEqual(prepare(next, []), next);
   assert.equal(original.length, 2);
   assert.equal((text.match(/本轮动态工具提示开始/g) ?? []).length, 1);
+});
+
+test("工作区提示要求先定位真实源码、同轮提交独立搜索和只读调用", () => {
+  assert.equal(buildWorkspaceToolsHint(false), "");
+  const hint = buildWorkspaceToolsHint(true);
+  assert.match(hint, /search_code.*真实源码.*read_file/);
+  assert.match(hint, /互不依赖.*搜索.*只读.*同一轮批量提交/);
 });
 
 test("部分能力白名单不会宣告未挂载的同类工具", () => {

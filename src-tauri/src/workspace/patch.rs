@@ -59,11 +59,22 @@ impl FilePatch {
 /// 因为这类补丁往往是模型生成时漏了上下文，静默容错只会让后续 hunk 匹配得更离谱。
 /// 每个文件块既可能是修改，也可能是新建（无 `---`）或删除（`+++ /dev/null`）。
 pub(super) fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
+    if let Some(marker) = ["*** Begin Patch", "*** Update File:", "*** Add File:", "*** Delete File:", "*** End Patch"]
+        .into_iter()
+        .find(|marker| text.lines().any(|line| line.trim_start().starts_with(marker)))
+    {
+        return Err(format!(
+            "补丁格式错误：检测到不支持的标记 `{marker}`。apply_patch 只接受标准 unified diff：必须使用 `--- a/path`、`+++ b/path` 与 `@@ -old +new @@`，不要包含 `*** Begin Patch`、`*** Update File` 或 `*** End Patch`。"
+        ));
+    }
+
     let mut patches = Vec::new();
     let mut current: Option<FilePatch> = None;
     let mut hunk: Option<Hunk> = None;
 
-    for (index, raw) in text.lines().enumerate() {
+    let mut remaining = (0, 0);
+    let mut lines = text.lines().enumerate();
+    while let Some((index, raw)) = lines.next() {
         let line_no = index + 1;
         if raw.starts_with("@@") {
             let patch = current
@@ -72,19 +83,41 @@ pub(super) fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
             if let Some(finished) = hunk.take() {
                 patch.hunks.push(finished);
             }
+            let (old_start, old_count, new_count) = parse_hunk_header(raw, line_no)?;
+            remaining = (old_count, new_count);
             hunk = Some(Hunk {
-                old_start: parse_hunk_header(raw, line_no)?,
+                old_start,
                 lines: Vec::new(),
             });
             continue;
         }
         if let Some(pending) = hunk.as_mut() {
-            if raw.starts_with("--- ") {
+            // 删除 SQL 注释也会生成 `--- `；范围未耗尽时只容忍明确的跨文件头。
+            let mut ahead = lines.clone();
+            let next_file = raw.strip_prefix("--- ").is_some_and(|old| {
+                let Some(new) = ahead.next().and_then(|(_, line)| line.strip_prefix("+++ ")) else {
+                    return false;
+                };
+                remaining == (0, 0)
+                    || (remaining != (1, 1)
+                        && ahead.next().is_some_and(|(_, line)| line.starts_with("@@"))
+                        && (old.starts_with("a/") && new.starts_with("b/")
+                            || old.starts_with("/dev/null")
+                            || new.starts_with("/dev/null")
+                            || old == new))
+            });
+            if next_file {
                 if let Some(finished) = hunk.take() {
                     current.as_mut().expect("存在文件补丁").hunks.push(finished);
                 }
             } else {
                 if let Some(line) = parse_hunk_line(raw, line_no)? {
+                    if line.kind != '+' {
+                        remaining.0 = remaining.0.saturating_sub(1);
+                    }
+                    if line.kind != '-' {
+                        remaining.1 = remaining.1.saturating_sub(1);
+                    }
                     pending.lines.push(line);
                 }
                 continue;
@@ -115,11 +148,8 @@ pub(super) fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
     Ok(patches)
 }
 
-/// 解析 hunk 头部（开发者 Jan），返回旧侧起始行号。
-///
-/// 形如 `@@ -12,5 +12,7 @@`，这里只取旧侧的起始行号：新侧范围可由
-/// [`Hunk::new_count`] 推算，多解析一份反而容易与补丁实际内容不一致。
-fn parse_hunk_header(raw: &str, line_no: usize) -> Result<usize, String> {
+/// 解析旧侧起始行号与两侧声明行数（开发者 Jan）。行数仅辅助分辨文件头，不强制校验。
+fn parse_hunk_header(raw: &str, line_no: usize) -> Result<(usize, usize, usize), String> {
     let spec = raw
         .trim_start_matches("@@")
         .trim()
@@ -127,17 +157,25 @@ fn parse_hunk_header(raw: &str, line_no: usize) -> Result<usize, String> {
         .next()
         .unwrap_or("")
         .trim();
-    let old = spec
-        .split_whitespace()
+    let mut ranges = spec.split_whitespace();
+    let old = ranges
         .next()
-        .ok_or_else(|| format!("第 {line_no} 行 hunk 缺少旧范围"))?;
-    old.strip_prefix('-')
-        .ok_or_else(|| format!("第 {line_no} 行 hunk 旧范围非法"))?
+        .ok_or_else(|| format!("第 {line_no} 行 hunk 缺少旧范围"))?
+        .strip_prefix('-')
+        .ok_or_else(|| format!("第 {line_no} 行 hunk 旧范围非法"))?;
+    let count = |range: &str| {
+        range
+            .split_once(',')
+            .and_then(|(_, n)| n.parse().ok())
+            .unwrap_or(1)
+    };
+    let start = old
         .split(',')
         .next()
         .unwrap_or("")
         .parse::<usize>()
-        .map_err(|_| format!("第 {line_no} 行 hunk 行号非法：{raw}"))
+        .map_err(|_| format!("第 {line_no} 行 hunk 行号非法：{raw}"))?;
+    Ok((start, count(old), ranges.next().map_or(0, count)))
 }
 
 /// 解析 hunk 内的一行内容（开发者 Jan）。
@@ -157,7 +195,9 @@ fn parse_hunk_line(raw: &str, line_no: usize) -> Result<Option<PatchLine>, Strin
             kind,
             text: chars.as_str().to_string(),
         })),
-        Some(other) => Err(format!("第 {line_no} 行 hunk 内容前缀非法：{other}")),
+        Some(other) => Err(format!(
+            "补丁格式错误：第 {line_no} 行 hunk 内容前缀非法：{other}。hunk 内容每行必须以空格、`+` 或 `-` 开头；apply_patch 仅接受标准 unified diff。"
+        )),
     }
 }
 

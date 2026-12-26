@@ -10,6 +10,16 @@ export function decodeBase64(encoded: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+/** 字节编码成 base64 文本（浏览器环境把下载的图片字节转成与后端一致的 base64 落盘） */
+export function encodeBase64(bytes: Uint8Array<ArrayBuffer>): string {
+  let binary = "";
+  // 分块拼接，避免一次性展开大数组撑爆调用栈
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  }
+  return btoa(binary);
+}
+
 /** base64 文本对应的原始字节数（用于浏览器演示环境统计产物大小） */
 export function base64ByteLength(encoded: string): number {
   const trimmed = encoded.replace(/=+$/, "").length;

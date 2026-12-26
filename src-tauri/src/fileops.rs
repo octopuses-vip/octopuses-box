@@ -11,7 +11,7 @@
 //! 或缓存 `outputs/<日期>/`），本机绝对路径只会在用户主动触发（拖放 / 文件对话框）时出现。
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -547,9 +547,179 @@ mod context_tests {
     }
 }
 
-/// Allow the WebView to stream only this selected MP4, including range requests when seeking.
+/// 扫描一段字节，检查是否存在含 MPEG-4 Part 2 视频轨（fourcc `mp4v`）的 `stsd` box。
+///
+/// 传入片段可能是文件头部或尾部，尾部起始未必落在 box 边界，因此按 `stsd` 字面量定位，
+/// 再用 box size 与 sample entry size 双重校验排除媒体数据区里的偶发命中；扫不到即返回
+/// false——检测是加固而非准入。
+fn mp4_is_unsupported(bytes: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos + 20 <= bytes.len() {
+        if &bytes[pos..pos + 4] == b"stsd" && pos >= 4 {
+            // pos 指向 'stsd'，其前 4 字节是 box size；box 必须完整落在片段内才算数
+            let size = u32::from_be_bytes([bytes[pos - 4], bytes[pos - 3], bytes[pos - 2], bytes[pos - 1]]) as usize;
+            if size >= 16 && pos - 4 + size <= bytes.len() {
+                // stsd：'stsd' 后接 version/flags(4) + entry_count(4)，sample entry fourcc 再偏移 4
+                let entry = pos + 12;
+                let entry_size =
+                    u32::from_be_bytes([bytes[entry], bytes[entry + 1], bytes[entry + 2], bytes[entry + 3]]) as usize;
+                if entry_size >= 8 && &bytes[entry + 4..entry + 8] == b"mp4v" {
+                    return true;
+                }
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+/// 每次扫描的头部 / 尾部字节数。
+///
+/// `moov`（含 `stsd`）在 faststart 文件里紧跟前几个 box 靠前，在普通转码/下载文件里落在尾部，
+/// 因此头尾各扫这一段即可覆盖绝大多数布局；单个片段扫不到另一片段的 box，不会产生误报。
+const MP4_SCAN_BYTES: u64 = 1024 * 1024;
+
+/// 读文件头部与尾部各一段，判断是否含系统播放器解不出的 MPEG-4 Part 2 视频轨。
+fn mp4_file_is_unsupported(path: &Path) -> Result<bool, String> {
+    let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+
+    let mut head = vec![0u8; MP4_SCAN_BYTES as usize];
+    let head_read = file.read(&mut head).map_err(|e| e.to_string())?;
+    head.truncate(head_read);
+    if mp4_is_unsupported(&head) {
+        return Ok(true);
+    }
+
+    if size > MP4_SCAN_BYTES {
+        file.seek(SeekFrom::Start(size - MP4_SCAN_BYTES))
+            .map_err(|e| e.to_string())?;
+        let mut tail = vec![0u8; MP4_SCAN_BYTES as usize];
+        let tail_read = file.read(&mut tail).map_err(|e| e.to_string())?;
+        tail.truncate(tail_read);
+        if mp4_is_unsupported(&tail) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 定位随包分发的 ffmpeg sidecar 二进制。
+///
+/// 打包后 sidecar 与主程序同目录（macOS 的 `Contents/MacOS/`、Windows 与 Linux 的可执行文件同目录），
+/// 开发态 Tauri 也会把它拷到 `target/{debug,release}/`，因此一律以当前可执行文件所在目录为准；
+/// Windows 需要额外的 `.exe` 后缀。
+fn sidecar_binary(name: &str) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位可执行文件：{e}"))?;
+    let dir = exe.parent().ok_or("无法定位可执行文件所在目录")?;
+    let candidate = if cfg!(windows) {
+        dir.join(format!("{name}.exe"))
+    } else {
+        dir.join(name)
+    };
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    Err(format!(
+        "缺少内置转码组件 {name}（期望位置 {}），无法预览该视频。",
+        candidate.display()
+    ))
+}
+
+/// 计算文件 SHA-256 十六进制摘要，作为转码缓存的唯一键。
+///
+/// 按内容取键而不是按文件名：同名文件被覆盖成不同内容后仍能命中正确的缓存，
+/// 不会把旧转码结果播给新内容。
+fn sha256_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for &byte in digest.iter() {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// 调用 ffmpeg 把 MPEG-4 Part 2 视频转成 H.264（`libx264`），并落盘到 `output`。
+///
+/// `-pix_fmt yuv420p` 保证 WKWebView 兼容；`-movflags +faststart` 把 `moov` 提到文件头，
+/// 让 asset 协议能按 range 边下边播；`-loglevel error` 只在失败时留 stderr，避免刷屏。
+///
+/// `-f mp4` 显式指定输出容器：转码先落到 `.part` 临时文件，其扩展名 ffmpeg 无法据此推断
+/// muxer，若不显式指定会报「Unable to choose an output format」。
+fn run_transcode(ffmpeg: &Path, input: &Path, output: &Path) -> Result<(), String> {
+    let result = std::process::Command::new(ffmpeg)
+        .arg("-y")
+        .arg("-i")
+        .arg(input)
+        .arg("-c:v")
+        .arg("libx264")
+        .arg("-pix_fmt")
+        .arg("yuv420p")
+        .arg("-c:a")
+        .arg("aac")
+        .arg("-movflags")
+        .arg("+faststart")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-f")
+        .arg("mp4")
+        .arg(output)
+        .output()
+        .map_err(|e| format!("无法启动转码组件：{e}"))?;
+    if !result.status.success() {
+        return Err(format!("视频转码失败：{}", String::from_utf8_lossy(&result.stderr).trim()));
+    }
+    Ok(())
+}
+
+/// 把源视频转码为 H.264 并缓存，返回可直接播放的文件路径（阻塞，供 `spawn_blocking` 使用）。
+///
+/// 缓存落在 `cache_dir/transcode/<sha256>.mp4`；已转过的直接复用，转码中断不会留下半成品——
+/// 先写 `.part` 临时文件，成功后一次 `rename` 到位。
+fn transcode_to_h264(source: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
+    let ffmpeg = sidecar_binary("ffmpeg")?;
+    let hash = sha256_hex(source)?;
+    let transcode_dir = cache_dir.join("transcode");
+    let target = transcode_dir.join(format!("{hash}.mp4"));
+    if target.is_file() {
+        return Ok(target);
+    }
+    fs::create_dir_all(&transcode_dir).map_err(|e| format!("创建转码缓存目录失败：{e}"))?;
+    let temp = transcode_dir.join(format!(".{hash}.{}.part", std::process::id()));
+    run_transcode(&ffmpeg, source, &temp)?;
+    fs::rename(&temp, &target).map_err(|e| format!("转码结果落盘失败：{e}"))?;
+    Ok(target)
+}
+
+/// 解析转码缓存的根目录：前端未传缓存目录时退回系统临时目录，保证仍能转码播放。
+fn transcode_cache_root(cache_dir: &str) -> PathBuf {
+    let root = PathBuf::from(cache_dir.trim());
+    if root.as_os_str().is_empty() {
+        return std::env::temp_dir().join("octopuses-transcode");
+    }
+    root
+}
+
+/// 取视频可被内置播放器直接播放的路径：系统能解码的直接返回源文件，
+/// 解不出的 MPEG-4 Part 2 转码成 H.264 后返回转码结果。
 #[tauri::command]
-pub fn video_preview_path(app: tauri::AppHandle, source: FileLocation) -> Result<String, String> {
+pub async fn video_preview_path(
+    app: tauri::AppHandle,
+    source: FileLocation,
+    cache_dir: String,
+) -> Result<String, String> {
     use tauri::Manager;
     if matches!(source, FileLocation::Absolute { .. }) {
         return Err("视频预览仅支持当前工作区和产物文件".into());
@@ -564,6 +734,114 @@ pub fn video_preview_path(app: tauri::AppHandle, source: FileLocation) -> Result
     if !path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("mp4")) {
         return Err("请选择 MP4 视频文件".into());
     }
-    app.asset_protocol_scope().allow_file(&path).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
+    // MPEG-4 Part 2（fourcc `mp4v`）系统播放器解不出画面：转码成 H.264 后再交给内置播放器，
+    // 而不是像此前那样报「另存后播放」——这才是真正的内置预览
+    let playable = if mp4_file_is_unsupported(&path)? {
+        let source_for_block = path.clone();
+        let cache_root = transcode_cache_root(&cache_dir);
+        tauri::async_runtime::spawn_blocking(move || transcode_to_h264(&source_for_block, &cache_root))
+            .await
+            .map_err(|e| format!("视频转码失败：{e}"))??
+    } else {
+        path
+    };
+    app.asset_protocol_scope().allow_file(&playable).map_err(|e| e.to_string())?;
+    Ok(playable.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod mp4_codec_tests {
+    use super::{mp4_file_is_unsupported, mp4_is_unsupported, sha256_hex, transcode_cache_root, MP4_SCAN_BYTES};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 全局自增序号，保证并发运行的用例拿到互不相同的临时文件路径
+    static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_mp4_path() -> PathBuf {
+        let seq = FILE_SEQ.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("octopuses-mp4-{}-{seq}.mp4", std::process::id()))
+    }
+
+    /// 构造一个最小 box：size(4) + type(4) + payload
+    fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// 构造一个只含单条视频轨的 moov，sample entry 的 fourcc 由调用方指定
+    fn moov_with_video_fourcc(fourcc: &[u8; 4]) -> Vec<u8> {
+        // stsd payload：version/flags(4) + entry_count(4) + sample entry(size 8 + fourcc 4)
+        let mut stsd_payload = Vec::new();
+        stsd_payload.extend_from_slice(&[0u8; 4]); // version/flags
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        stsd_payload.extend_from_slice(&8u32.to_be_bytes()); // sample entry size（仅含 fourcc，最小即可）
+        stsd_payload.extend_from_slice(fourcc);
+        let stsd = box_bytes(b"stsd", &stsd_payload);
+        let stbl = box_bytes(b"stbl", &stsd);
+        let minf = box_bytes(b"minf", &stbl);
+        let mdia = box_bytes(b"mdia", &minf);
+        let trak = box_bytes(b"trak", &mdia);
+        box_bytes(b"moov", &trak)
+    }
+
+    #[test]
+    fn flags_mpeg4_part2_as_unsupported() {
+        assert!(mp4_is_unsupported(&moov_with_video_fourcc(b"mp4v")));
+    }
+
+    #[test]
+    fn passes_h264_avc1() {
+        assert!(!mp4_is_unsupported(&moov_with_video_fourcc(b"avc1")));
+    }
+
+    #[test]
+    fn passes_when_no_moov_present() {
+        assert!(!mp4_is_unsupported(&box_bytes(b"ftyp", &[0u8; 8])));
+    }
+
+    /// 模拟 moov 落在文件尾部的普通 MP4（前段用超过一个扫描片的无关数据填充），
+    /// 验证文件级检测会读尾部而不是只看头部
+    #[test]
+    fn file_scan_detects_moov_at_tail() {
+        let path = temp_mp4_path();
+        let mut data = vec![0u8; MP4_SCAN_BYTES as usize + 1024];
+        data.extend_from_slice(&moov_with_video_fourcc(b"mp4v"));
+        fs::write(&path, &data).unwrap();
+        assert!(mp4_file_is_unsupported(&path).unwrap());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_scan_passes_plain_h264() {
+        let path = temp_mp4_path();
+        fs::write(&path, moov_with_video_fourcc(b"avc1")).unwrap();
+        assert!(!mp4_file_is_unsupported(&path).unwrap());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn sha256_hex_hashes_file_contents() {
+        let path = temp_mp4_path();
+        fs::write(&path, b"hello").unwrap();
+        assert_eq!(
+            sha256_hex(&path).unwrap(),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn transcode_cache_root_falls_back_to_temp_when_empty() {
+        assert!(transcode_cache_root("").starts_with(std::env::temp_dir()));
+        assert!(transcode_cache_root("   ").starts_with(std::env::temp_dir()));
+        assert_eq!(
+            transcode_cache_root("/tmp/my-cache"),
+            std::path::PathBuf::from("/tmp/my-cache")
+        );
+    }
 }

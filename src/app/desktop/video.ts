@@ -20,11 +20,16 @@ export function downloadVideo(job: VideoJob, url: string, key?: string): Promise
   return invoke("video_download", { dir: job.dir, name: job.file, url, ...(key ? { key } : {}) });
 }
 
-/** Authorize an individual file and hand its native asset URL to the player. */
-export async function videoPreviewUrl(source: FileLocation): Promise<string> {
+/**
+ * Authorize an individual file and hand its native asset URL to the player.
+ *
+ * 桌面端把缓存目录一并传给后端：源视频若是系统解不出的 MPEG-4 Part 2 编码，
+ * 后端会转码成 H.264 并把结果缓存在该目录下，再返回可播放的 asset 地址。
+ */
+export async function videoPreviewUrl(source: FileLocation, cacheDir: string): Promise<string> {
   if (!isDesktopRuntime()) {
     const bytes = source.kind === "artifact" ? await readArtifactBytes(source.dir, source.name) : await readFileBytes(source);
     return URL.createObjectURL(new Blob([bytes], { type: "video/mp4" }));
   }
-  return convertFileSrc(await invoke<string>("video_preview_path", { source }));
+  return convertFileSrc(await invoke<string>("video_preview_path", { source, cacheDir }));
 }

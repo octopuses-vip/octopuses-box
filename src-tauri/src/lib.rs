@@ -26,6 +26,8 @@ mod mcp;
 mod mcp_http;
 mod office;
 mod model_proxy;
+mod ipc_upload;
+mod run_tickets;
 mod video;
 mod parallel;
 mod platform;
@@ -85,6 +87,24 @@ pub fn run() {
         .manage(audio_segments::AudioSegmentsState::default())
         .manage(audio_source::AudioSourcesState::default())
         .manage(knowledge::KnowledgeState::default())
+        .on_page_load(|webview, page| {
+            use tauri::{webview::PageLoadEvent, Manager};
+            if webview.label() != tray::MAIN_WINDOW {
+                return;
+            }
+            let pid = std::process::id();
+            match page.event() {
+                PageLoadEvent::Started => {
+                    SESSION_EXIT_LISTENING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    run_tickets::main_page_started();
+                    let count = webview.state::<model_proxy::ModelProxyState>().main_page_started();
+                    trace::write(&format!("主窗口加载 Started pid={pid} 中断模型流={count}"));
+                }
+                PageLoadEvent::Finished => {
+                    trace::write(&format!("主窗口加载 Finished pid={pid}"));
+                }
+            }
+        })
         .setup(|app| {
             use tauri::Manager;
             // 埋点：先记下启动现场，之后无论进程怎么消失，日志里都留有「它确实启动过」的证据
@@ -129,16 +149,28 @@ pub fn run() {
             knowledge::knowledge_model_status,
             knowledge::knowledge_model_asset,
             knowledge_db::knowledge_request,
+            workspace::local_llm::environment::training_environment,
+            workspace::local_llm::local_llm_exports,
+            workspace::local_llm::local_llm_run,
+            workspace::local_llm::training::local_llm_plan,
+            workspace::local_llm::training::local_llm_train,
             knowledge::knowledge_model_set_enabled,
             knowledge::knowledge_model_download,
             knowledge::knowledge_model_cancel,
             knowledge::knowledge_model_remove,
+            ipc_upload::ipc_upload_begin,
+            ipc_upload::ipc_upload_append,
+            ipc_upload::ipc_upload_drop,
             cache::cache_default_dir,
             cache::cache_record_location,
             cache::cache_init,
             cache::cache_info,
             cache::cache_write,
             cache::cache_write_atomic,
+            cache::journal::journal_read,
+            cache::journal::journal_read_chunk,
+            cache::journal::journal_read_drop,
+            cache::journal::journal_replace,
             cache::cache_read_optional,
             cache::cache_append,
             cache::cache_read,
@@ -170,6 +202,8 @@ pub fn run() {
             client_api::client_models,
             client_api::client_check_update,
             model_proxy::model_stream,
+            model_proxy::take_interrupted_streams,
+            run_tickets::set_run_ticket,
             audio_segments::audio_prepare,
             audio_segments::audio_transcribe_segment,
             audio_segments::audio_release,
@@ -186,6 +220,7 @@ pub fn run() {
             session_db::video_save_job,
             model_proxy::model_abort,
             model_proxy::model_fetch,
+            model_proxy::model_fetch_base64,
             updater::update_download_and_install,
             updater::update_take_result,
             office::office_render,

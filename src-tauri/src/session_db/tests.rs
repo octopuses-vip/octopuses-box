@@ -143,29 +143,29 @@ fn load_empty_database_returns_empty() {
     fs::remove_dir_all(&root).ok();
 }
 
-#[test]
-fn list_is_metadata_only_and_get_returns_only_selected_conversation() {
+#[tokio::test]
+async fn list_is_metadata_only_and_get_returns_only_selected_conversation() {
     let root = scratch("lazy-load");
     for id in ["one", "two"] {
         let mut record = conversation(id, 1, 2);
         record.messages.push(message(&format!("{id}-m"), "assistant", 0, None, vec![item(&format!("{id}-i"), 0, "text", r#"{"text":"完整历史"}"#)]));
         save(&root, &record).unwrap();
     }
-    let summaries = session_db_list(root.to_string_lossy().into()).unwrap();
+    let summaries = session_db_list(root.to_string_lossy().into()).await.unwrap();
     assert_eq!(summaries.len(), 2);
     assert!(summaries.iter().all(|c| c.messages.is_empty()));
-    let selected = session_db_get(root.to_string_lossy().into(), "one".into()).unwrap().unwrap();
+    let selected = session_db_get(root.to_string_lossy().into(), "one".into()).await.unwrap().unwrap();
     assert_eq!(selected.id, "one");
     assert_eq!(selected.messages.len(), 1);
     assert!(selected.messages[0].items[0].payload.contains("完整历史"));
-    assert!(session_db_get(root.to_string_lossy().into(), "missing".into()).unwrap().is_none());
+    assert!(session_db_get(root.to_string_lossy().into(), "missing".into()).await.unwrap().is_none());
     assert_eq!(load(&root).unwrap().iter().map(|c| c.messages.len()).sum::<usize>(), 2);
     fs::remove_dir_all(root).ok();
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "manual history-loading benchmark with 10,000 fixture messages"]
-fn benchmark_metadata_versus_full_history() {
+async fn benchmark_metadata_versus_full_history() {
     let root = scratch("history-benchmark");
     for conversation_index in 0..100 {
         let mut record = conversation(&format!("c{conversation_index}"), conversation_index, conversation_index);
@@ -180,7 +180,7 @@ fn benchmark_metadata_versus_full_history() {
     let full_ms = begin.elapsed().as_secs_f64() * 1000.0;
     let full_bytes = serde_json::to_vec(&all).unwrap().len();
     let begin = std::time::Instant::now();
-    let summaries = session_db_list(root.to_string_lossy().into()).unwrap();
+    let summaries = session_db_list(root.to_string_lossy().into()).await.unwrap();
     let summary_ms = begin.elapsed().as_secs_f64() * 1000.0;
     let summary_bytes = serde_json::to_vec(&summaries).unwrap().len();
     assert_eq!(all.iter().map(|c| c.messages.len()).sum::<usize>(), 10_000);
@@ -575,16 +575,16 @@ fn usage_survives_reopening_database() {
     fs::remove_dir_all(&root).ok();
 }
 
-#[test]
-fn video_reservations_are_unique_and_removed_with_their_thread() {
+#[tokio::test]
+async fn video_reservations_are_unique_and_removed_with_their_thread() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().to_string_lossy().into_owned();
     save(root.path(), &conversation("thread", 1, 1)).unwrap();
     let write = |create, value: &str| video_save_job(dir.clone(), "thread".into(), "turn".into(), value.into(), create);
-    write(true, "submitting").unwrap();
-    assert!(write(true, "submitting").is_err());
-    write(false, "queued").unwrap();
-    assert_eq!(video_jobs(dir.clone()).unwrap(), ["queued"]);
-    session_db_delete(dir.clone(), "thread".into()).unwrap();
-    assert!(video_jobs(dir).unwrap().is_empty());
+    write(true, "submitting").await.unwrap();
+    assert!(write(true, "submitting").await.is_err());
+    write(false, "queued").await.unwrap();
+    assert_eq!(video_jobs(dir.clone()).await.unwrap(), ["queued"]);
+    session_db_delete(dir.clone(), "thread".into()).await.unwrap();
+    assert!(video_jobs(dir).await.unwrap().is_empty());
 }

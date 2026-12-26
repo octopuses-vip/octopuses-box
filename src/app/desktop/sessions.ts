@@ -182,8 +182,8 @@ export async function saveStoredConversation(
     saveBrowserSessionDb(cachePath, conversations);
     return;
   }
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("session_db_save", { cacheDir: cachePath, conversation });
+  const { invokeWithUpload } = await import("./ipcUpload");
+  await invokeWithUpload<void>("session_db_save", { cacheDir: cachePath }, "conversation", conversation);
 }
 
 /**

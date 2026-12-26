@@ -48,12 +48,40 @@ test("会话入库排除推理和工具日志，保留文字附件，不收录�
     { id: "u", role: "user", items: [{ id: "t", type: "text", text: "问题", streaming: false }],
       attachments: [{ id: "f", name: "资料.txt", mime: "text/plain", size: 10, kind: "file", dataUrl: null, text: "附件原文" }] },
     { id: "a", role: "assistant", items: [{ id: "r", type: "reasoning", text: "隐藏思考", done: true },
-      { id: "t", type: "text", text: "最终回复", streaming: false }, { id: "s", type: "text", text: "未完成片段", streaming: true }] },
+      { id: "t", type: "text", text: "最终回复", streaming: false }, { id: "s", type: "text", text: "未完成片段", streaming: true },
+      { id: "log", type: "tool_call", kind: "read_file", title: "工具", command: null, status: "success", output: "隐藏工具日志", durationMs: 1 }] },
   ];
   const value = await conversationSource(thread, messages);
   assert.match(value.body, /附件原文/); assert.match(value.body, /最终回复/);
-  assert.doesNotMatch(value.body, /隐藏思考|未完成片段/);
+  assert.doesNotMatch(value.body, /隐藏思考|未完成片段|隐藏工具日志/);
   assert.equal(value.hash, (await conversationSource(thread, messages)).hash);
+});
+
+test("浏览器预训练导出仅使用所选来源，每行一个 text，保留 Unicode、原文和不完整会话", async () => {
+  const scope = "test-pretraining-export";
+  const doc: KnowledgeSource = { ...source, id: "doc", kind: "document", body: '  中文🙂 "引号" \\路径\r\n\n' + "正文🙂".repeat(20_000) + "\n",
+    title: "仅用于勾选的标题", messages: [], threadId: null };
+  const conversation: KnowledgeSource = { ...source, body: "不信任的旧索引正文", messages: [
+    { id: "a", role: "assistant", content: "可独立成文的开场", reasoning: "不可导出的思考" },
+    { id: "empty", role: "assistant", content: "\u0085\uFEFF　" },
+    { id: "q", role: "user", content: "未回答的问题\n\n[附件：资料.txt]\n附件原文🙂" },
+  ] };
+  const blank = { ...doc, id: "blank", body: "\u0085\uFEFF　\r\n" };
+  const emptyChat = { ...source, id: "blank-chat", body: "仅有旧索引", messages: [] };
+  await knowledgeRequest(scope, { op: "put", source: { ...doc, body: "知识库中的旧版本" }, chunks: [] });
+  await knowledgeRequest(scope, { op: "put", source: { ...doc, id: "excluded", body: "未勾选的资料" }, chunks: [] });
+  const action = { op: "export", format: "pretraining", path: "corpus.jsonl" } as const;
+  const result = await knowledgeRequest<{ count: number; skipped: number; text: string }>(scope,
+    { ...action, sources: [doc, conversation, blank, emptyChat] });
+  assert.equal(result.count, 2);
+  assert.equal(result.skipped, 2);
+  assert.ok(result.text.endsWith("\n"));
+  assert.deepEqual(result.text.slice(0, -1).split("\n").map((line) => JSON.parse(line)), [
+    { text: doc.body }, { text: "助手：可独立成文的开场\n\n用户：未回答的问题\n\n[附件：资料.txt]\n附件原文🙂" },
+  ]);
+  assert.equal((await knowledgeRequest<KnowledgeSource>(scope, { op: "get", id: doc.id })).body, "知识库中的旧版本");
+  await assert.rejects(knowledgeRequest(scope, { ...action, sources: [] }), /至少勾选/);
+  await assert.rejects(knowledgeRequest(scope, { ...action, sources: [blank, emptyChat] }), /没有可导出的有效数据/);
 });
 
 test("知识库上传去重、搜索、缓存隔离、删除与三种 JSONL 导出", async () => {
