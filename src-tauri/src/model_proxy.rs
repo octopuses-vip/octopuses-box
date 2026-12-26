@@ -29,36 +29,89 @@ const STREAM_EVENT: &str = "model-stream";
 /// 由 [`model_abort`] 取出并触发。
 #[derive(Default)]
 pub struct ModelProxyState {
-    /// requestId → 取消信号
-    inflight: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    requests: Mutex<Requests>,
+}
+
+#[derive(Default)]
+struct Requests {
+    inflight: HashMap<String, (oneshot::Sender<()>, Option<String>)>,
+    interrupted: HashMap<String, (std::time::Instant, String)>,
 }
 
 impl ModelProxyState {
-    /// 取句柄表；锁中毒说明别的请求在持锁时 panic 过，此时数据仍可用，继续复用而不是再 panic
-    fn inflight(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<()>>> {
-        self.inflight
+    /// 取消、结束、换页在同一把锁下竞争，只有换页先到才允许恢复。
+    fn requests(&self) -> MutexGuard<'_, Requests> {
+        self.requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 登记一次请求，返回取消信号的接收端供请求任务 `select!` 监听
     pub(crate) fn begin(&self, request_id: &str) -> oneshot::Receiver<()> {
+        self.begin_stream(request_id, None)
+    }
+
+    fn begin_stream(&self, request_id: &str, ticket: Option<String>) -> oneshot::Receiver<()> {
         let (sender, receiver) = oneshot::channel();
-        self.inflight().insert(request_id.to_string(), sender);
+        self.requests().inflight.insert(
+            request_id.to_string(),
+            (sender, ticket.filter(|t| !t.is_empty() && t.len() <= 2048)),
+        );
         receiver
     }
 
     /// 注销一次请求；正常结束与主动中断都要调用，否则句柄表会一直增长
     pub(crate) fn finish(&self, request_id: &str) {
-        self.inflight().remove(request_id);
+        self.requests().inflight.remove(request_id);
     }
 
-    /// 触发一次取消；句柄不存在说明请求已结束，忽略即可
+    /// 主动停止也撤销刚交接、尚未领取的请求。
     fn cancel(&self, request_id: &str) {
-        if let Some(sender) = self.inflight().remove(request_id) {
+        let mut requests = self.requests();
+        requests.interrupted.remove(request_id);
+        if let Some((sender, _)) = requests.inflight.remove(request_id) {
             let _ = sender.send(());
         }
     }
+
+    /// 只交接标记过的普通对话流。丢弃 sender 使旧任务的 select! 停止等待上游。
+    pub(crate) fn main_page_started(&self) -> usize {
+        let mut requests = self.requests();
+        let Requests { inflight, interrupted } = &mut *requests;
+        interrupted.clear();
+        let now = std::time::Instant::now();
+        inflight.retain(|id, (_, ticket)| match ticket.take() {
+            Some(value) => {
+                interrupted.insert(id.clone(), (now, value));
+                false
+            }
+            None => true,
+        });
+        interrupted.len()
+    }
+
+    /// 只在本进程留存一次；不依赖 pid 或前端持久化的「运行中」标记。
+    fn take_interrupted(&self) -> Vec<String> {
+        self.requests()
+            .interrupted
+            .drain()
+            .filter_map(|(_, (at, value))| (at.elapsed().as_secs() < 90).then_some(value))
+            .collect()
+    }
+}
+
+/// 新页面只可领取主窗口自己的交接信息，不返回请求体、响应或连接密钥。
+#[tauri::command]
+pub fn take_interrupted_streams(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ModelProxyState>,
+) -> Vec<String> {
+    if window.label() != crate::tray::MAIN_WINDOW {
+        return Vec::new();
+    }
+    let mut tickets = state.take_interrupted();
+    tickets.extend(crate::run_tickets::take());
+    tickets
 }
 
 /// 回传给前端的流式事件。
@@ -99,6 +152,10 @@ fn event<'a>(kind: &'a str, request_id: &'a str) -> StreamEvent<'a> {
 
 /// 发送一个流式事件；窗口已销毁等情况下发送失败不影响请求本身
 fn emit(app: &AppHandle, event: StreamEvent<'_>) {
+    // 先注销再发布终态，避免工具已经交给前端时仍被判为等待模型。
+    if event.kind != "chunk" {
+        app.state::<ModelProxyState>().finish(event.request_id);
+    }
     let _ = app.emit(STREAM_EVENT, event);
 }
 
@@ -153,12 +210,24 @@ pub async fn model_stream(
     request_id: String,
     url: String,
     key: String,
-    payload: Value,
+    payload: Option<Value>,
+    upload_id: Option<String>,
+    reload_ticket: Option<String>,
+    window: tauri::WebviewWindow,
 ) -> Result<(), String> {
-    let cancel = app.state::<ModelProxyState>().begin(&request_id);
-    forward_stream(&app, &request_id, &url, &key, payload, cancel).await;
+    let cancel = app.state::<ModelProxyState>().begin_stream(
+        &request_id, reload_ticket.filter(|_| window.label() == crate::tray::MAIN_WINDOW),
+    );
+    // 先登记取消句柄，再解析大包；解析失败也走统一注销路径。
+    let result = match crate::ipc_upload::resolve("model_stream", payload, upload_id) {
+        Ok(payload) => {
+            forward_stream(&app, &request_id, &url, &key, payload, cancel).await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
     app.state::<ModelProxyState>().finish(&request_id);
-    Ok(())
+    result
 }
 
 /// 流式转发本体：与 [`model_stream`] 拆开，便于「登记 → 转发 → 注销」的时序在命令里一目了然
@@ -562,6 +631,40 @@ mod tests {
 
         // 已注销的请求再次取消是空操作，不应 panic
         state.cancel("req-1");
+    }
+
+    #[test]
+    fn page_load_only_hands_off_active_tagged_requests_once() {
+        let state = ModelProxyState::default();
+        let mut other = state.begin("other");
+        let mut live = state.begin_stream("live", Some("ticket".into()));
+        let _done = state.begin_stream("done", Some("old".into()));
+        state.finish("done");
+        let _stopped = state.begin_stream("stopped", Some("stop".into()));
+        state.cancel("stopped");
+        assert!(state.take_interrupted().is_empty());
+        assert_eq!(state.main_page_started(), 1);
+        assert!(live.try_recv().is_err());
+        assert_eq!(other.try_recv(), Ok(None));
+        state.finish("live");
+        assert!(ModelProxyState::default().take_interrupted().is_empty());
+        assert_eq!(state.take_interrupted(), vec!["ticket"]);
+        assert!(state.take_interrupted().is_empty());
+    }
+
+    #[test]
+    fn cancel_late_or_expire_drops_reload_ticket() {
+        let state = ModelProxyState::default();
+        let _a = state.begin_stream("a", Some("cancel".into()));
+        let _b = state.begin_stream("b", Some("expired".into()));
+        assert_eq!(state.main_page_started(), 2);
+        state.cancel("a");
+        state.requests().interrupted.get_mut("b").unwrap().0 -= std::time::Duration::from_secs(91);
+        assert!(state.take_interrupted().is_empty());
+        let _c = state.begin_stream("c", Some("old page".into()));
+        assert_eq!(state.main_page_started(), 1);
+        assert_eq!(state.main_page_started(), 0);
+        assert!(state.take_interrupted().is_empty());
     }
 
     #[test]

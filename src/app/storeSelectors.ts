@@ -24,6 +24,10 @@ export function connectionFromModel(model: RemoteModel, manualImageInput: boolea
     modelId: model.code,
     supportsImages: resolveSupportsImages(model, manualImageInput),
     visionModelId: "",
+    ...(typeof model.contextWindowTokens === "number" && model.contextWindowTokens > 0
+      ? { contextWindowTokens: model.contextWindowTokens } : {}),
+    ...(typeof model.maxInputTokens === "number" && model.maxInputTokens > 0
+      ? { maxInputTokens: model.maxInputTokens } : {}),
   };
 }
 

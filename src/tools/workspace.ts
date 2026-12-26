@@ -30,7 +30,7 @@ export const PROJECT_WRITE_FILE_TOOL: ChatTool = {
   type: "function",
   function: {
     name: WRITE_FILE_TOOL_NAME,
-    description: "把完整内容覆盖写入当前项目工作区内的文件，父目录不存在时自动创建。小修改优先使用 apply_patch。",
+    description: "把完整内容覆盖写入当前项目工作区内的文件，父目录不存在时自动创建。已有大型源码文件的局部修改禁止用该工具整体重写，必须优先使用 apply_patch，避免误删既有代码与注释。",
     parameters: {
       type: "object",
       properties: {
@@ -47,11 +47,11 @@ export const APPLY_PATCH_TOOL: ChatTool = {
   type: "function",
   function: {
     name: APPLY_PATCH_TOOL_NAME,
-    description: "将 unified diff 补丁应用到当前项目，支持新增、修改和删除文件。",
+    description: "将标准 unified diff 补丁应用到当前项目，支持新增、修改和删除文件。只接受 ---/+++ 文件头与 @@ hunk；禁止包含 *** Begin Patch、*** Update File、*** End Patch 等其他补丁协议标记。",
     parameters: {
       type: "object",
       properties: {
-        patch: { type: "string", description: "包含 ---/+++ 文件头和 @@ hunk 的统一 diff 文本" },
+        patch: { type: "string", description: "标准 unified diff 文本：必须包含 ---/+++ 文件头和 @@ hunk，禁止 *** Begin Patch / *** Update File / *** End Patch 标记" },
       },
       required: ["patch"],
       additionalProperties: false,
@@ -63,11 +63,12 @@ export const SEARCH_CODE_TOOL: ChatTool = {
   type: "function",
   function: {
     name: SEARCH_CODE_TOOL_NAME,
-    description: "在当前项目内搜索文本，自动忽略 .git、node_modules、target、dist 等目录。",
+    description: "在当前项目内搜索文本，默认跳过 .git、node_modules、target、dist、output、.maven-dev 等目录及编译产物。独立搜索请在同一轮批量提交。",
     parameters: {
       type: "object",
       properties: {
         query: { type: "string", description: "要查找的文本" },
+        path: { type: "string", description: "工作区内搜索起始目录，默认项目根。优先指定源码目录；确需检查生成目录时可显式指定该目录。" },
         limit: { type: "integer", minimum: 1, maximum: 500, description: "最大结果数量，默认 100" },
       },
       required: ["query"],
@@ -116,7 +117,8 @@ export const WORKSPACE_TOOLS: ChatTool[] = [
 export function buildWorkspaceToolsHint(enabled: boolean): string {
   if (!enabled) return "";
   return [
-    "处理当前项目源码时，先 search_code 定位、再 read_file 读到你实际要谈论的那部分内容，然后才回答或修改。",
+    "处理当前项目时，先用 search_code 在真实源码目录定位，避免把生成副本当作源码；再用 read_file 读取相关内容后回答或修改。",
+    "互不依赖的搜索和其他只读调用应在同一轮批量提交多个工具调用；依赖前序结果的调用留到下一轮。",
     "没有读过的文件不得引用其内容，也不要凭文件名、目录名或通用惯例推断它的实现——那样给出的是猜测，不是这个项目的事实。",
     "小范围修改用 apply_patch，完整新建或整体覆盖才用 write_file；修改后用 test_runner 验证。所有路径均限制在当前项目工作区内。",
   ].join("");
@@ -245,10 +247,14 @@ export async function runWorkspaceTool(
       if (typeof args.query !== "string" || args.query.trim().length === 0) {
         return { ok: false, output: "search_code 缺少非空 query。", changed: false };
       }
+      if (args.path !== undefined && (typeof args.path !== "string" || !args.path.trim())) {
+        return { ok: false, output: "search_code 的 path 必须是非空目录路径。", changed: false };
+      }
       const matches = await searchWorkspaceCode(
         projectPath,
         args.query,
         typeof args.limit === "number" ? args.limit : undefined,
+        args.path,
       );
       const output = matches.length === 0
         ? "未找到匹配内容。"

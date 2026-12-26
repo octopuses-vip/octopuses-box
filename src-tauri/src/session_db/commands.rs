@@ -55,8 +55,15 @@ pub async fn session_db_load(cache_dir: String) -> Result<Vec<StoredConversation
 
 /// 保存单个会话到会话库
 #[tauri::command]
-pub async fn session_db_save(cache_dir: String, conversation: StoredConversation) -> Result<(), String> {
-    blocking!(save(Path::new(&cache_dir), &conversation))
+pub async fn session_db_save(
+    cache_dir: String,
+    conversation: Option<StoredConversation>,
+    upload_id: Option<String>,
+) -> Result<(), String> {
+    blocking!({
+        let conversation = crate::ipc_upload::resolve("session_db_save", conversation, upload_id)?;
+        save(Path::new(&cache_dir), &conversation)
+    })
 }
 
 /// 从会话库删除单个会话（会话 + 消息 + 片段 + 用量）

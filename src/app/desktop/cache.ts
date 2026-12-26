@@ -197,8 +197,8 @@ export async function writeCacheFile(
     saveBrowserCache();
     return;
   }
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("cache_write", { path: root, relative, contents });
+  const { invokeWithUpload } = await import('./ipcUpload');
+  await invokeWithUpload<void>('cache_write', { path: root, relative }, 'contents', contents);
 }
 
 /** 追加写入缓存文件（用于日志） */
@@ -213,8 +213,8 @@ export async function appendCacheFile(
     saveBrowserCache();
     return;
   }
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("cache_append", { path: root, relative, contents });
+  const { invokeWithUpload } = await import('./ipcUpload');
+  await invokeWithUpload<void>('cache_append', { path: root, relative }, 'contents', contents);
 }
 
 /** 读取缓存文件（relative 为相对缓存根目录的路径）；文件不存在或读取失败时返回 null */
@@ -252,8 +252,8 @@ export async function clearCache(root: string, scope: "temp" | "all"): Promise<C
 /** Atomic snapshots for work that must survive a renderer or process restart. */
 export async function writeCacheAtomic(root: string, relative: string, contents: string): Promise<void> {
   if (!isDesktopRuntime()) return writeCacheFile(root, relative, contents);
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("cache_write_atomic", { path: root, relative, contents });
+  const { invokeWithUpload } = await import("./ipcUpload");
+  await invokeWithUpload<void>("cache_write_atomic", { path: root, relative }, "contents", contents);
 }
 
 /** Treat only a missing cache file as empty, preserving other storage failures. */

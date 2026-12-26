@@ -74,10 +74,11 @@ export async function searchWorkspaceCode(
   projectPath: string,
   query: string,
   limit?: number,
+  path?: string,
 ): Promise<WorkspaceSearchMatch[]> {
   requireDesktopWorkspace();
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<WorkspaceSearchMatch[]>("workspace_search_code", { projectPath, query, limit });
+  return invoke<WorkspaceSearchMatch[]>("workspace_search_code", { projectPath, query, limit, path });
 }
 
 export interface WorkspaceRuleFile {

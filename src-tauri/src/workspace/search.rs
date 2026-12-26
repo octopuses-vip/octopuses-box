@@ -10,6 +10,33 @@ const IGNORED_DIRS: &[&str] = &[
     "build",
     ".next",
     "coverage",
+    "output",
+    "out",
+    ".maven-dev",
+    ".m2",
+    ".gradle",
+    ".cache",
+    "__pycache__",
+];
+
+const COMPILED_EXTENSIONS: &[&str] = &[
+    "class",
+    "jar",
+    "war",
+    "ear",
+    "pyc",
+    "pyo",
+    "o",
+    "obj",
+    "a",
+    "so",
+    "dylib",
+    "dll",
+    "exe",
+    "rlib",
+    "rmeta",
+    "wasm",
+    "tsbuildinfo",
 ];
 
 /// 递归搜索目录、把命中行累积进 matches（开发者 Jan）。
@@ -48,7 +75,16 @@ pub(super) fn search_dir(
             search_dir(root, &path, query, limit, matches)?;
             continue;
         }
-        if !file_type.is_file() {
+        if !file_type.is_file()
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    COMPILED_EXTENSIONS
+                        .iter()
+                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                })
+        {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {

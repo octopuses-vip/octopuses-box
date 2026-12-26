@@ -1,7 +1,10 @@
 /** 桌面适配层：models。运行环境差异在此处理，界面只调用公开函数。 */
 import { type ModelConnection } from "./connectionTypes";
 import { encodeBase64 } from "./encoding";
+import { invokeWithUpload } from "./ipcUpload";
 import { isDesktopRuntime } from "./runtime";
+
+const streamControllers = new Map<string, AbortController>();
 
 /* ============================ 模型请求代理 ============================ */
 
@@ -65,24 +68,34 @@ export async function listenModelStream(
  */
 export async function startModelStream(request: {
   requestId: string;
+  reloadTicket?: string;
   url: string;
   key: string;
   /** 已构造好的请求体：协议细节留在前端，Rust 只负责转发 */
   payload: unknown;
 }): Promise<void> {
   if (!isDesktopRuntime()) throw new Error("模型流式代理仅在桌面端可用。");
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("model_stream", {
-    requestId: request.requestId,
-    url: request.url,
-    key: request.key,
-    payload: request.payload,
-  });
+  const controller = new AbortController();
+  const { requestId, reloadTicket, url, key, payload } = request;
+  streamControllers.set(requestId, controller);
+  try {
+    await invokeWithUpload<void>("model_stream", { requestId, reloadTicket, url, key }, "payload", payload, controller.signal);
+  } finally {
+    streamControllers.delete(requestId);
+  }
 }
 
+
+/** 主窗口换页交接，只消费一次。 */
+export async function takeInterruptedStreams(): Promise<string[]> {
+  if (!isDesktopRuntime()) return [];
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string[]>("take_interrupted_streams");
+}
 /** 中断一次进行中的模型请求；请求已结束时是空操作 */
 export async function abortModelStream(requestId: string): Promise<void> {
   if (!isDesktopRuntime()) return;
+  streamControllers.get(requestId)?.abort();
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("model_abort", { requestId });
 }

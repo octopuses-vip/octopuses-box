@@ -4,7 +4,7 @@ import { DEFAULT_KNOWLEDGE_FILE_MB, normalizeKnowledgeFileMb } from "../../../kn
 import {
   DEFAULT_MAX_TOOL_ROUNDS,
   normalizeRunLimit,
-  MAX_TOOL_ROUNDS_CEILING,
+  normalizeToolRounds,
   DEFAULT_MAX_RUN_DURATION_SECS,
   MAX_RUN_DURATION_CEILING_SECS,
   normalizeRunTokens,
@@ -38,6 +38,8 @@ export const createPreferencesSlice: StoreSlice<
   | "knowledgeFileLimitMb"
   | "setKnowledgeFileLimitMb"
   | "setModelRetryCount"
+  | "contextOutputReserveTokens"
+  | "setContextOutputReserveTokens"
 > = (set) => ({
   trustReadOnlyCommands: true,
 
@@ -62,13 +64,10 @@ export const createPreferencesSlice: StoreSlice<
 
   clearAutoApprovalDenylist: () => set({ autoApprovalDenylist: [] }),
 
-  // 单次运行的上限默认对齐 CLI 的 LoopPolicy：10 轮 / 30 分钟 / token 不限
+  // 普通执行的轮数、时长和 token 预算分别设置。
   maxToolRounds: DEFAULT_MAX_TOOL_ROUNDS,
 
-  setMaxToolRounds: (value) =>
-    set({
-      maxToolRounds: normalizeRunLimit(value, DEFAULT_MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS_CEILING),
-    }),
+  setMaxToolRounds: (value) => set({ maxToolRounds: normalizeToolRounds(value) }),
 
   maxRunDurationSecs: DEFAULT_MAX_RUN_DURATION_SECS,
 
@@ -96,6 +95,12 @@ export const createPreferencesSlice: StoreSlice<
         CONTEXT_COMPACT_THRESHOLD_CEILING_TOKENS,
       ),
     }),
+
+  // 输出预留：0 表示按窗口自适应（默认给窗口 1/8、最多 8192）
+  contextOutputReserveTokens: 0,
+
+  setContextOutputReserveTokens: (value) =>
+    set({ contextOutputReserveTokens: normalizeRunLimit(value, 0, 65_536) }),
 
   // 默认关闭：转储是排查手段，开启与否属于这台机器上的偏好，因此跟着落盘
   modelTraceEnabled: false,

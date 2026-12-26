@@ -1,4 +1,5 @@
 import { taskKey, taskState, changeGoal } from "../tasks/store";
+import { flushJournal } from "../tasks/journal";
 import type { LocalBinding } from "../app/desktop/localLlm";
 
 import { writeCacheFile } from "../app/desktop/cache";
@@ -52,6 +53,8 @@ export function describeStopReason(
       return `已达到单次运行的时长上限（${formatBudgetDuration(limits.durationSecs)}），本次运行已停止。可在设置页调高上限后重新发起。`;
     case "tokenBudget":
       return `已达到单次运行的 token 上限（${limits.tokens ?? 0}），本次运行已停止。可在设置页调高上限后重新发起。`;
+    case "stalled":
+      return "连续调用工具没有取得新结果，本次运行已暂停。请调整执行方案后再继续。";
     default:
       return "";
   }
@@ -163,10 +166,9 @@ export function messageText(items: StreamItem[]): string {
  * 旧会话的卡片缺少 `callId` / `name` 时整条跳过，绝不拼出「有 tool_calls 却没有对应 tool 结果」
  * 的畸形请求；执行中被打断、尚未落结果的卡片同样跳过。
  *
- * `coveredCount` 是滚动摘要已覆盖的消息条数（`Thread.contextCoveredCount`）：这些消息不再
- * 进入上下文，由摘要代替。返回值里的 `boundaries[k]` 标记「前 k 条未覆盖消息」展开出的
- * ChatMessage 条数，供自动压缩按消息粒度规划折叠点——切在消息边界上天然不会拆散
- * tool 配对（配对都在单条助手消息内部生成）。
+ * `coveredCount` 是滚动摘要已覆盖的 UI 消息条数（`Thread.contextCoveredCount`）：这些消息不再
+ * 进入上下文，由摘要代替。返回值里的 `boundaries[k]` 标记「前 k 条未覆盖 UI 消息」展开出的
+ * ChatMessage 条数。每个工具调用单独形成一个配对单元，使旧会话中无正文分隔的工具卡片也可独立折叠。
  */
 export function buildHistory(
   messages: Message[] | undefined,
@@ -210,8 +212,10 @@ export function buildHistory(
     };
     for (const item of message.items) {
       if (item.type === "text") {
+        if (pending.length > 0) flush();
         text += item.text;
       } else if (item.type === "question") {
+        if (pending.length > 0) flush();
         text += `${text.length > 0 ? "\n" : ""}${questionSummary(item)}`;
       } else if (item.type === "tool_call" && item.callId && item.name && (item.status !== "running" || (item.videoJobId && videoResult?.(item.videoJobId)))) {
         pending.push({
@@ -223,6 +227,7 @@ export function buildHistory(
           // 完整结果优先；旧会话只有被截断的展示文本时退回用它，总好过丢掉整轮工具历史
           result: (item.videoJobId ? videoResult?.(item.videoJobId) : undefined) ?? item.result ?? item.output,
         });
+        flush();
       }
     }
     flush();
@@ -325,6 +330,13 @@ export function runSlot(threadId: string): ThreadRun {
 export type AgentSubmitMode = "run" | "queue" | "steer";
 
 export interface AgentRequest {
+  /** 子代理入队时继承本次委派树的预算，独立用户请求不复用。 */
+  treeBudget?: import("./treeBudget").TreeBudget;
+  reload?: { progress: import("../tasks/reload").ReloadProgress; hash: string };
+  interrupted?: boolean;
+  implementPlan?: boolean;
+  durable?: boolean;
+  recovery?: import("../tasks/journal").DurableRequest;
   localBinding?: LocalBinding | null;
   scope?: string | null;
   regenerateFrom?: string;
@@ -334,10 +346,11 @@ export interface AgentRequest {
   attachments: MessageAttachment[];
   source: "user" | "automation";
   automationRunId: string | null;
-  resolve: (outcome: AgentRunOutcome) => void;
+  resolve: (outcome: AgentRunOutcome, reason?: RunStopReason, detail?: string) => void;
 }
 
 export interface AgentRunOptions {
+  implementPlan?: boolean;
   regenerateFrom?: string;
   mode?: AgentSubmitMode;
   source?: AgentRequest["source"];
@@ -435,9 +448,13 @@ async function drainThread(threadId: string, execute: AgentExecutor): Promise<vo
   }
   refreshThreadRunStates();
   let outcome: AgentRunOutcome = "failed";
+  let reason: RunStopReason | undefined;
+  let detail: string | undefined;
   try {
     const result = await execute(request.threadId, request.prompt, request.attachments, request.regenerateFrom, slot.abort.signal);
     outcome = result.outcome;
+    reason = result.reason;
+    detail = result.message;
     if (request.automationRunId) {
       useAppStore.getState().updateAutomationRun(request.automationRunId, {
         status: outcome,
@@ -474,7 +491,7 @@ async function drainThread(threadId: string, execute: AgentExecutor): Promise<vo
         return { messages: { ...state.messages, [threadId]: selectAnswerVersion(messages, lastUser.id, previous.id) }, sessionNotices: { ...state.sessionNotices, [threadId]: "重新生成未完成，已恢复上一版本；可通过回答版本切换查看。" } };
       });
     }
-    request.resolve(outcome);
+    request.resolve(outcome, request.interrupted && outcome === "aborted" ? "clientInterrupted" : reason, detail);
     slot.active = null;
     slot.startedAt = 0;
     slot.abort?.abort(); slot.abort = null;
@@ -558,8 +575,13 @@ export function disposeThreadRun(threadId: string): void {
 /** 函数级说明（开发者 Jan）：执行 stopAllThreadRuns 的单一职责，并返回可供调用方继续处理的结果。 */
 export async function stopAllThreadRuns(): Promise<void> {
   const pending = [...threadRuns.values()].flatMap((slot) => slot.done ? [slot.done] : []);
+  for (const slot of threadRuns.values()) {
+    for (const r of slot.queue) r.interrupted = true;
+    if (slot.active && !slot.abort?.signal.aborted) slot.active.interrupted = true;
+  }
   for (const id of [...threadRuns.keys()]) disposeThreadRun(id);
   await Promise.all(pending);
+  await flushJournal();
 }
 useAppStore.subscribe((state, before) => {
   if (state.threads === before.threads && state.cachePath === before.cachePath) return;

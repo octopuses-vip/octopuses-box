@@ -106,6 +106,10 @@ export type RunStopReason =
   | "timeBudget"
   | "tokenBudget"
   | "userInterrupted"
+  | "incompleteStream" | "outputLimit" | "streamError" | "emptyResponse"
+  | "invalidResponse" | "contentFilter" | "streamTimeout" | "httpError"
+  | "authError" | "transportError" | "contextLimit" | "unfinishedPlan"
+  | "checkpointError" | "toolUncertain" | "clientInterrupted" | "toolError" | "stalled"
   | "error";
 
 /** 每轮回答的执行事实快照，随消息 payload 保存，不读取当前设置还原历史。 */
@@ -489,6 +493,10 @@ export interface RemoteModel {
   supportsImages?: boolean;
   /** Optional declaration that this model accepts the file transcription endpoint. */
   supportsAudioTranscription?: boolean;
+  /** 模型总上下文窗口（token）；后台未下发时缺省 */
+  contextWindowTokens?: number;
+  /** 模型最大输入 token；缺省时按窗口减输出预留推算 */
+  maxInputTokens?: number;
 }
 
 /**

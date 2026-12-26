@@ -19,6 +19,7 @@ import { attachmentMime, createAttachment, formatBytes } from "../../model/attac
 import { type AttachmentBatch } from "../../model/attachmentDraft";
 import { attachmentDraftFor, draftKey } from "../../model/conversationDrafts";
 import { ContextChip } from "./ContextChip";
+import { ContextStatus } from "./ContextStatus";
 import { AgentPicker } from "./AgentPicker";
 import { ComposerMorePicker } from "./ComposerMorePicker";
 import { EffortSlider } from "./EffortSlider";
@@ -564,6 +565,7 @@ export function Composer({
               <PermissionPicker />
             </div>
             <div className="composer__row-group composer__row-group--end">
+              {!offline && <ContextStatus />}
               {(!offline || hasContext) && <ContextChip onAddAttachments={() => {
                 if (!isDesktopRuntime()) { fileInputRef.current?.click(); return; }
                 addFiles(pickFiles({ title: "选择附件" }).then((paths) => restoreFiles(paths.map((path) => ({ path, name: path.split(/[\\/]/).pop() ?? path, file: null })))));

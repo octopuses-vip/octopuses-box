@@ -211,6 +211,12 @@ pub struct RemoteModel {
     /// Optional capability for the file transcription endpoint.
     #[serde(default, alias = "supports_audio_transcription")]
     pub supports_audio_transcription: Option<bool>,
+    /// 模型总上下文窗口（token）；后台未下发时为 None
+    #[serde(default, alias = "context_window_tokens")]
+    pub context_window_tokens: Option<u32>,
+    /// 模型最大输入 token；后台未下发时为 None
+    #[serde(default, alias = "max_input_tokens")]
+    pub max_input_tokens: Option<u32>,
 }
 
 /// 登录请求体，字段名与服务端约定一致

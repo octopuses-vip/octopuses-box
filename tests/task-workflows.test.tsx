@@ -135,8 +135,15 @@ test("实际模型请求区分普通计划和持续目标，验收完成后下�
       const journal = new Map<string, string>();
       mockIPC(async (cmd, raw) => {
         const args = raw as Record<string, unknown>;
-        if (cmd === "cache_read_optional") return journal.get(String(args.relative)) ?? null;
-        if (cmd === "cache_write_atomic") { journal.set(String(args.relative), String(args.contents)); return; }
+        if (cmd === 'journal_read') return `[${journal.get(String(args.id)) ?? ''}]`;
+        if (cmd === 'journal_replace') {
+          const contents = String(args.contents);
+          const record = JSON.parse(contents);
+          assert.equal(Array.isArray(record), false);
+          assert.equal(args.expected, journal.has(record.id) ? JSON.parse(journal.get(record.id)!).revision : null);
+          journal.set(record.id, contents);
+          return;
+        }
         if (["cache_write", "cache_append", "artifact_prepare_dir", "session_db_save"].includes(cmd)) return;
         assert.equal(cmd, "model_stream");
         const payload = args.payload as { tools: ChatTool[]; messages: ChatMessage[] };

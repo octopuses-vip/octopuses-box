@@ -353,8 +353,8 @@ test("/video 这一轮等到视频下载完成，自动重连时仍在运行，�
   try {
     mockIPC(async (cmd, raw) => {
       const args = raw as Record<string, string>;
-      if (cmd === "cache_read_optional") return journal.get(args.relative) ?? null;
-      if (cmd === "cache_write_atomic") { journal.set(args.relative, args.contents); return; }
+      if (cmd === 'journal_read') return `[${journal.get(args.id) ?? ''}]`;
+      if (cmd === 'journal_replace') { journal.set(JSON.parse(args.contents).id, args.contents); return; }
       if (["cache_write", "cache_append", "artifact_prepare_dir", "session_db_save", "video_save_job"].includes(cmd)) return;
       if (cmd === "video_jobs") return [];
       if (cmd === "video_download") return downloadGate;

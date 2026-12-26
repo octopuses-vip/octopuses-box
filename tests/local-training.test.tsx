@@ -364,12 +364,20 @@ test("普通会话走真实调度入口：固定提交版本、只传当前问�
   const actions = useAppStore.getState();
   actions.bindLocalModel(binding);
   const calls: string[] = [], prompts: LocalTrial[] = [];
-  let journal: string | null = null, saveError = false;
+  const journal = new Map<string, string>();
+  let saveError = false;
   mockIPC((cmd, raw) => {
     calls.push(cmd);
     switch (cmd) {
-      case "cache_read_optional": return journal;
-      case "cache_write_atomic": journal = (raw as {contents:string}).contents; return;
+      case 'journal_read': {
+        const { id } = raw as { id?: string };
+        return id ? `[${journal.get(id) ?? ''}]` : `[${[...journal.values()].join(',')}]`;
+      }
+      case 'journal_replace': {
+        const { contents } = raw as { contents: string };
+        journal.set(JSON.parse(contents).id, contents);
+        return;
+      }
       case "cache_write": return;
       case "session_db_save": if (saveError) throw new Error("disk full"); return;
       case "local_llm_exports": return (raw as {directory:string}).directory === next.path ? childList : parentList;
@@ -417,5 +425,5 @@ test("普通会话走真实调度入口：固定提交版本、只传当前问�
   for (const token of ["EOS", "推理失败", "纯文本", "消息尚未保存"]) assert.ok(transcript.includes(token), token);
   assert.equal(prompts.length, 5);
   assert.deepEqual(await pendingRequests(scope), []);
-  assert.deepEqual([...new Set(calls)].sort(), ["cache_read_optional","cache_write","cache_write_atomic","local_llm_exports","local_llm_run","session_db_save"]);
+  assert.deepEqual([...new Set(calls)].sort(), ["cache_write","journal_read","journal_replace","local_llm_exports","local_llm_run","session_db_save"]);
 }));

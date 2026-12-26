@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { DesktopApiSetting } from "../api/DesktopApiSetting";
 import { ComputerSettings } from "../computer/ComputerSettings";
+import { ContextSettings } from "../context/ContextSettings";
 import { WindowsSandboxSetup } from "../components/WindowsSandboxSetup";
 import { WorkflowPreferences } from "../workflows/WorkflowPreferences";
 
@@ -13,6 +14,7 @@ import { APP_NAME, APP_VERSION } from "../app/meta";
 import { supportsBackgroundAgents, supportsKernelSandbox } from "../app/platform";
 import { LocalLlmLauncher } from "../knowledge/LocalLlmDialog";
 import { useAppStore } from "../app/state";
+import { DEFAULT_MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS_CEILING } from "../app/state/preferences";
 import { selectActiveThread } from "../app/storeSelectors";
 import { SCHEME_OPTIONS, THEME_PRESETS } from "../app/theme";
 import type { SettingsCategory } from "../app/types";
@@ -117,12 +119,6 @@ export function SettingsPage() {
   const setMaxRunTokens = useAppStore((state) => state.setMaxRunTokens);
   const modelRetryCount = useAppStore((state) => state.modelRetryCount);
   const setModelRetryCount = useAppStore((state) => state.setModelRetryCount);
-  const contextCompactThresholdTokens = useAppStore(
-    (state) => state.contextCompactThresholdTokens,
-  );
-  const setContextCompactThresholdTokens = useAppStore(
-    (state) => state.setContextCompactThresholdTokens,
-  );
   /** 正在移除全部后台定时项 */
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentMessage, setAgentMessage] = useState<string | null>(null);
@@ -723,16 +719,15 @@ export function SettingsPage() {
         <div className="page__section">
           <div className="page__section-label">单次运行的上限</div>
           <p className="page__desc">
-            一次请求可能因为工具调用产生多轮往返。达到任一项上限时会停止本次运行、在会话里给出提示，
-            并把该次运行记为未完成；调大上限可让更长的任务跑完。轮数与时长填 0 都表示不限，
-            但两者同时为 0 时本次运行将没有任何自动停止条件，只能手动停止。
+            一次请求可能因工具调用产生多轮往返。轮数、时长和 token 上限分别生效，
+            填 0 只取消对应的限制。运行中仍可手动停止。
           </p>
           <div className="list-row">
             <span className="list-row__main">
               <span className="list-row__title">工具调用轮数上限</span>
               <span className="list-row__desc">
-                达到后不再向模型提供工具，强制它给出结论。与命令行版的 max_iterations 对齐，默认 10
-                轮；填 0 表示不限轮数。
+                普通执行默认 {DEFAULT_MAX_TOOL_ROUNDS} 轮，最多可设 {MAX_TOOL_ROUNDS_CEILING} 轮；填 0 表示不限轮数。
+                达到上限后不再向模型提供工具。升级时保留已保存的值。
               </span>
             </span>
             <input
@@ -740,6 +735,7 @@ export function SettingsPage() {
               style={{ width: 88 }}
               type="number"
               min={0}
+              max={MAX_TOOL_ROUNDS_CEILING}
               value={maxToolRounds}
               aria-label="工具调用轮数上限"
               onChange={(event) => {
@@ -773,7 +769,7 @@ export function SettingsPage() {
             <span className="list-row__main">
               <span className="list-row__title">单次运行 token 上限</span>
               <span className="list-row__desc">
-                按服务端返回的累计用量判定；填 0 表示不限。与命令行版的 max_total_tokens 对齐。
+                按本次运行各轮的累计用量判定，不是单次请求的模型窗口；填 0 表示不限。
               </span>
             </span>
             <input
@@ -793,9 +789,7 @@ export function SettingsPage() {
             <span className="list-row__main">
               <span className="list-row__title">模型请求重试次数</span>
               <span className="list-row__desc">
-                模型请求失败（网络中断、服务端瞬时错误）时自动按指数退避重试，重试耗尽才停止任务，
-                尽量不让一次抖动打断整轮运行；重试过程会在会话里逐次提示。默认 3 次；填 0
-                表示关闭重试、失败立即停止。
+                网络中断或服务端瞬时错误时按指数退避重试，不用于上下文超限恢复。默认 3 次；填 0 关闭网络重试。
               </span>
             </span>
             <input
@@ -814,31 +808,7 @@ export function SettingsPage() {
           </div>
         </div>
 
-        <div className="page__section">
-          <div className="page__section-label">上下文自动压缩</div>
-          <div className="list-row">
-            <span className="list-row__main">
-              <span className="list-row__title">压缩阈值（token）</span>
-              <span className="list-row__desc">
-                每次发起请求前估算整段上下文，超过该阈值就把最旧的若干条消息折叠进一段滚动摘要，
-                让请求保持在模型的上下文窗口内；摘要会随会话保存。默认 100000，
-                大致对应 128k~200k 窗口模型的安全区间；填 0 表示关闭自动压缩。
-              </span>
-            </span>
-            <input
-              className="form__input"
-              style={{ width: 120 }}
-              type="number"
-              min={0}
-              value={contextCompactThresholdTokens}
-              aria-label="上下文自动压缩阈值（token）"
-              onChange={(event) => {
-                const next = readLimitInput(event.target.value);
-                if (next !== null) setContextCompactThresholdTokens(next);
-              }}
-            />
-          </div>
-        </div>
+        <ContextSettings />
 
         {supportsBackgroundAgents() ? (
           <div className="page__section">

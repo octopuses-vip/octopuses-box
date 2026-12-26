@@ -5,8 +5,7 @@ import { LOCAL_CHAT, applyLoadedModels } from "./models";
 import type { LocalBinding } from "../desktop/localLlm";
 import {
   normalizeRunLimit,
-  DEFAULT_MAX_TOOL_ROUNDS,
-  MAX_TOOL_ROUNDS_CEILING,
+  normalizeToolRounds,
   DEFAULT_MAX_RUN_DURATION_SECS,
   MAX_RUN_DURATION_CEILING_SECS,
   normalizeRunTokens,
@@ -22,6 +21,8 @@ export const STORE_PERSIST_VERSION = 5;
 export function restorePreferences(raw: unknown, current: AppStore): AppStore {
   const { offlineChat, ...saved } = (raw ?? {}) as ReturnType<typeof selectPersistedState>;
   const state = { ...current, ...saved };
+  // 同版本恢复不会经过 migratePersistedState，也需校验轮数上限。
+  state.maxToolRounds = normalizeToolRounds(state.maxToolRounds);
   const b: LocalBinding | undefined = offlineChat?.binding;
   if (!b || typeof b.root !== "string" || typeof b.python !== "string" || typeof b.model?.path !== "string"
     || typeof b.model.stamp !== "string" || !Number.isSafeInteger(b.model.modifiedMs)
@@ -64,6 +65,7 @@ export function selectPersistedState(state: AppStore) {
     maxRunTokens: state.maxRunTokens,
     // 压缩阈值同样是设备级偏好：调过的阈值重启后继续生效
     contextCompactThresholdTokens: state.contextCompactThresholdTokens,
+    contextOutputReserveTokens: state.contextOutputReserveTokens,
     // 模型请求重试次数是设备级偏好：重启后保持用户调过的值
     modelRetryCount: state.modelRetryCount,
     knowledgeFileLimitMb: state.knowledgeFileLimitMb,
@@ -99,11 +101,7 @@ export function migratePersistedState(persisted: unknown): ReturnType<typeof sel
   delete next.autoReviewModel;
   delete next.autoReviewMaxPerRun;
   delete next.autoReviewMaxPerSession;
-  next.maxToolRounds = normalizeRunLimit(
-    next.maxToolRounds,
-    DEFAULT_MAX_TOOL_ROUNDS,
-    MAX_TOOL_ROUNDS_CEILING,
-  );
+  next.maxToolRounds = normalizeToolRounds(next.maxToolRounds);
   next.maxRunDurationSecs = normalizeRunLimit(
     next.maxRunDurationSecs,
     DEFAULT_MAX_RUN_DURATION_SECS,
@@ -116,6 +114,7 @@ export function migratePersistedState(persisted: unknown): ReturnType<typeof sel
     DEFAULT_CONTEXT_COMPACT_THRESHOLD_TOKENS,
     CONTEXT_COMPACT_THRESHOLD_CEILING_TOKENS,
   );
+  next.contextOutputReserveTokens = normalizeRunLimit(next.contextOutputReserveTokens, 0, 65_536);
   // 转储只在显式为 true 时开启：缺字段、取到字符串或别的旧值一律按关闭处理
   next.modelTraceEnabled = next.modelTraceEnabled === true;
   // 模型请求重试次数：缺字段补默认值（旧数据升级不应静默变成「从不重试」），非法取值收敛到合法区间

@@ -11,8 +11,8 @@ export function reviveRightPanelWidth(width: number | null): number | null {
   return typeof width === "number" && width > 0 ? width : null;
 }
 
-/** 单次运行的默认轮数上限：与 CLI `LoopPolicy.max_iterations` 的取值对齐 */
-export const DEFAULT_MAX_TOOL_ROUNDS = 10;
+/** 桌面端普通执行的默认轮数上限；已保存的有效偏好优先。 */
+export const DEFAULT_MAX_TOOL_ROUNDS = 60;
 
 /** 单次运行的默认时长预算（秒）：与 CLI `LoopPolicy.max_duration_secs` 的取值对齐 */
 export const DEFAULT_MAX_RUN_DURATION_SECS = 1800;
@@ -69,6 +69,11 @@ export function normalizeRunLimit(value: unknown, fallback: number, ceiling: num
   const rounded = Math.floor(value);
   if (rounded <= 0) return 0;
   return Math.min(rounded, ceiling);
+}
+
+/** 设置、迁移与同版本恢复共用规则，保留显式的 0（不限）和旧默认值 10。 */
+export function normalizeToolRounds(value: unknown): number {
+  return normalizeRunLimit(value, DEFAULT_MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS_CEILING);
 }
 
 /** 收敛 token 预算：`null`、非有限数与非正数一律视为「不限」 */

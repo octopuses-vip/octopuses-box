@@ -83,6 +83,10 @@ function normalizeEntry(entry: unknown, index: number): { model?: RemoteModel; e
       description: typeof item.description === "string" ? item.description.trim() : "",
       // 未写该字段时保持 undefined（而不是 false）：交给设置页的「允许图片输入」手动开关兜底
       supportsImages: typeof item.supportsImages === "boolean" ? item.supportsImages : undefined,
+      ...(typeof item.contextWindowTokens === "number" && Number.isFinite(item.contextWindowTokens) && item.contextWindowTokens > 0
+        ? { contextWindowTokens: Math.floor(item.contextWindowTokens) } : {}),
+      ...(typeof item.maxInputTokens === "number" && Number.isFinite(item.maxInputTokens) && item.maxInputTokens > 0
+        ? { maxInputTokens: Math.floor(item.maxInputTokens) } : {}),
       ...(typeof item.supportsChat === "boolean" ? { supportsChat: item.supportsChat } : {}),
       ...(typeof item.supportsAudioTranscription === "boolean" ? { supportsAudioTranscription: item.supportsAudioTranscription } : {}),
     },
@@ -154,6 +158,8 @@ export function serializeLocalModels(models: RemoteModel[]): string {
       description: model.description,
     };
     if (typeof model.supportsImages === "boolean") entry.supportsImages = model.supportsImages;
+    if (typeof model.contextWindowTokens === "number") entry.contextWindowTokens = model.contextWindowTokens;
+    if (typeof model.maxInputTokens === "number") entry.maxInputTokens = model.maxInputTokens;
     if (typeof model.supportsChat === "boolean") entry.supportsChat = model.supportsChat;
     if (typeof model.supportsAudioTranscription === "boolean") entry.supportsAudioTranscription = model.supportsAudioTranscription;
     return entry;

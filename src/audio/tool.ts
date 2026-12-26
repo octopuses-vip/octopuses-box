@@ -64,5 +64,6 @@ export async function runAudioTool(call: ToolCall, context: ToolCallExecutionCon
     context.patch(id, (item) => item.type === "tool_call" ? { ...item, status: ok ? "success" : "error", output: ok ? "转写完成，完整文字已保存为文件。" : "转写未完成，可查看结果后重试。", durationMs: Date.now() - started } : item);
   }
   context.patch(id, (item) => item.type === "tool_call" ? { ...item, output, result: output } : item);
+  if (context.state) context.state.ok = ok;
   return output;
 }

@@ -17,7 +17,7 @@
   "bugs": {
     "url": "https://github.com/octopuses-vip/octopuses-box/issues"
   },
-  "version": "0.47.108",
+  "version": "0.47.116",
   "type": "module",
   "scripts": {
     "test": "tsx --tsconfig tsconfig.json --test tests/*.test.tsx",

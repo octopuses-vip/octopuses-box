@@ -76,8 +76,10 @@ pub fn cache_info(path: String) -> Result<CacheInfo, String> {
 pub fn cache_write(
     path: String,
     relative: String,
-    contents: String,
+    contents: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<CacheFileInfo, String> {
+    let contents = crate::ipc_upload::resolve("cache_write", contents, upload_id)?;
     write_file(Path::new(&path), &relative, &contents)
 }
 
@@ -86,8 +88,10 @@ pub fn cache_write(
 pub fn cache_append(
     path: String,
     relative: String,
-    contents: String,
+    contents: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<CacheFileInfo, String> {
+    let contents = crate::ipc_upload::resolve("cache_append", contents, upload_id)?;
     append_file(Path::new(&path), &relative, &contents)
 }
 
@@ -167,9 +171,22 @@ pub fn artifact_migrate_legacy(
     migrate_legacy(Path::new(&cache_dir), &targets)
 }
 
-/// Atomically replace a recovery journal so a crash cannot truncate the prior snapshot.
+/// 在阻塞线程内消费快照并原子替换，避免大字段解析和磁盘操作占用主线程。
 #[tauri::command]
-pub fn cache_write_atomic(path: String, relative: String, contents: String) -> Result<(), String> {
+pub async fn cache_write_atomic(
+    path: String,
+    relative: String,
+    contents: Option<String>,
+    upload_id: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let contents = crate::ipc_upload::resolve("cache_write_atomic", contents, upload_id)?;
+        write_cache_atomic(path, relative, contents)
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// 非 IPC 调用直接传入快照原文。
+pub fn write_cache_atomic(path: String, relative: String, contents: String) -> Result<(), String> {
     let root = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
     let target = super::layout::resolve(&root, &relative)?;
     let parent = target.parent().ok_or("缓存路径无效")?;

@@ -78,7 +78,7 @@ const PERMISSION_MODE_ORDER: Record<PermissionMode, number> = {
 };
 
 /** 判断一个字符串是否为合法档位（用于容忍 Agent 声明里的未知取值） */
-function isPermissionMode(value: string): value is PermissionMode {
+export function isPermissionMode(value: string): value is PermissionMode {
   return value === "ask" || value === "auto-readonly" || value === "auto-all";
 }
 
