@@ -75,6 +75,15 @@ test('剩余累计预算不足时不发主请求', async t => {
   assert.equal(contextEvents(f.id).at(-1)?.reason, 'tokenBudget');
 });
 
+test('设置不限时首轮已累计超过 500 万 token，执行器仍继续下一轮', async t => {
+  const first = `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'read-budget', type: 'function', function: { name: 'read_file', arguments: '{"path":"missing.txt"}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 6_000_000, completion_tokens: 10, total_tokens: 6_000_010 } })}\n\n`;
+  const last = `data: ${JSON.stringify({ choices: [{ delta: { content: '已确认无法读取该文件' }, finish_reason: 'stop' }] })}\n\n`;
+  const f = fixture(t, first, last);
+  assert.equal(await f.run(), 'success');
+  assert.equal(f.requests.length, 2);
+  assert.equal(await f.pending().then(records => records.length), 0);
+});
+
 test('同一回答发生 502 后精简旧正文，保留原任务且不残留失败流', async t => {
   const frame = (content: string) => `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] })}\n\n`;
   const f = fixture(t, frame('上轮内容'.repeat(3000)), 502, frame('验证完成'));
