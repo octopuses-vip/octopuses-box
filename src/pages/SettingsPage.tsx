@@ -769,7 +769,7 @@ export function SettingsPage() {
             <span className="list-row__main">
               <span className="list-row__title">单次运行 token 上限</span>
               <span className="list-row__desc">
-                按本次运行各轮的累计用量判定，不是单次请求的模型窗口；填 0 表示不限。
+                主代理与子代理共享本次运行的累计 token 额度；填 0 表示不限，不影响模型的单次上下文窗口。
               </span>
             </span>
             <input

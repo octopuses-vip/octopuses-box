@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2ea44f" />
-  <img alt="version" src="https://img.shields.io/badge/version-0.48.0-blue" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.48.1-blue" />
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" />
   <img alt="tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" />
   <img alt="react" src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black" />
@@ -55,6 +55,13 @@ octopuses 面向需要统一管理大模型接入的组织与个人。它把「�
 ---
 
 ## 版本历史
+
+### v0.48.1 · 2026-12-28 · 修复 token 设置不限仍被 500 万预算截停
+
+- 现象：设置「单次运行 token 上限」为 0 后，主任务仍提示「主代理及子代理共享的 5000000 token 预算不足」。
+- 根因：单次运行设置已将 0 归一化为 null，但执行树另有固定 500 万预算，未读取用户设置。
+- 修复：共享账本改为读取用户设置，null 时累计 token 不设上限，正数时主代理与子代理共享指定额度；保留并发预占、幂等结算、模型单次输出限制和独立请求次数限制。设置页明确共享额度语义。
+- 验证：新增累计超过 1800 万 token 的模拟模型用量回归、超过旧上限的有限额度回归，以及首轮报告超过 600 万 token 后执行器继续第二轮的集成回归；前端构建、全量测试、架构检查及 Rust check 通过。该测试验证预算计算，不代表调用生产模型消耗了对应额度。
 
 ### v0.48.0 · 2026-12-28 · 桌面 Agent 独立运行与 IPC 帧上限
 

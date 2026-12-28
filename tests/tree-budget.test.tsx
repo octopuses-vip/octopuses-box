@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Thread } from "../src/app/types";
 import { requestRound, RoundFailure } from "../src/hooks/requestRound";
-import { createTreeBudget, TREE_MAX_TOKENS } from "../src/hooks/treeBudget";
+import { createTreeBudget } from "../src/hooks/treeBudget";
 import { HttpError } from "../src/model/client";
 import { MAX_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_DEPTH, parseSubagentArgs, threadDepth } from "../src/tools/subagent";
 
@@ -35,8 +35,9 @@ test("主、子、只读各自受 200/80/50 限制，所有节点合计不超过
 });
 
 test("并发发送前预占共享余额，优先结算实际 usage，未上报时估算输出", async () => {
-  const root = createTreeBudget();
-  const pending = root.child().reserve(TREE_MAX_TOKENS - 110, 50);
+  const tokenLimit = 5_000_000;
+  const root = createTreeBudget(false, false, tokenLimit);
+  const pending = root.child().reserve(tokenLimit - 110, 50);
   const options = { treeBudget: root.child(true), signal: new AbortController().signal, retries: 0, deadline: Infinity,
     measure: () => 40, text: () => "完成", clear() {}, prune: () => 0, warn() {} };
   await requestRound({ ...options, send: async (_, limit) => {
@@ -45,13 +46,38 @@ test("并发发送前预占共享余额，优先结算实际 usage，未上报�
     return { toolCalls: [], usage: { promptTokens: 25, completionTokens: 5, reasoningTokens: 0, totalTokens: 30 } };
   } });
   pending.settle(100);
-  assert.equal(root.remainingTokens, TREE_MAX_TOKENS - 130);
+  assert.equal(root.remainingTokens, tokenLimit - 130);
   await requestRound({ ...options, send: async () => ({ toolCalls: [], usage: null }) });
-  assert.ok(root.remainingTokens < TREE_MAX_TOKENS - 170);
+  assert.ok(root.remainingTokens < tokenLimit - 170);
+});
+
+test('不限累计 token 时主代理与并行子代理均可超过旧 500 万上限，输出额度仍有限', async () => {
+  const root = createTreeBudget(false, false, null);
+  for (const node of [root, root.child(), root.child(true)]) {
+    await requestRound({ treeBudget: node, signal: new AbortController().signal, retries: 0, deadline: Infinity,
+      measure: () => 6_000_000, outputReserve: 4096, text: () => '完成', clear() {}, prune: () => 0, warn() {},
+      send: async (_, limit) => {
+        assert.equal(limit, 4096);
+        assert.ok(Number.isFinite(limit));
+        return { toolCalls: [], usage: { promptTokens: 6_000_000, completionTokens: 10, reasoningTokens: 0, totalTokens: 6_000_010 } };
+      },
+    });
+  }
+  assert.equal(root.remainingTokens, Infinity);
+});
+
+test('用户设置超过旧 500 万时共享账本采用实际设置，并且重复结算不重复扣减', () => {
+  const root = createTreeBudget(false, false, 12_000_000);
+  const pending = root.child().reserve(6_000_000, 4096);
+  pending.settle(6_000_010);
+  pending.settle(6_000_010);
+  assert.equal(root.remainingTokens, 5_999_990);
+  assert.throws(() => root.child(true).reserve(6_000_000), { reason: 'tokenBudget' });
 });
 
 test("超限精简重发不绕过只读请求上限", async () => {
-  const review = createTreeBudget().child(true);
+  const tokenLimit = 100_000;
+  const review = createTreeBudget(false, false, tokenLimit).child(true);
   for (let i = 0; i < review.maxRequests - 1; i++) review.reserve(1).settle();
   let sends = 0, size = 20;
   await assert.rejects(requestRound({ treeBudget: review, signal: new AbortController().signal, retries: 0, deadline: Infinity,
@@ -59,5 +85,5 @@ test("超限精简重发不绕过只读请求上限", async () => {
     send: async () => { sends++; throw new HttpError(502, "Your input exceeds the context window of this model."); },
   }), { reason: "maxRounds" });
   assert.equal(sends, 1);
-  assert.equal(review.remainingTokens, TREE_MAX_TOKENS - (review.maxRequests - 1) - 20);
+  assert.equal(review.remainingTokens, tokenLimit - (review.maxRequests - 1) - 20);
 });

@@ -230,7 +230,7 @@ export function createAgentExecutor(
       // 子代理会话（由 run_subagent 派生）一律不挂 ask_user：委派出去的任务无人值守，
       // 需要确认时应由主代理在父会话层面提问，而不是把问题抛给一个没有用户在场的子会话。
       const isSubagentThread = Boolean(thread?.parentThreadId);
-      const treeBudget = active?.treeBudget ?? createTreeBudget(isSubagentThread);
+      const treeBudget = active?.treeBudget ?? createTreeBudget(isSubagentThread, false, store.maxRunTokens);
       const reviewOnly = treeBudget.readOnly;
       const askUserAllowed = !isSubagentThread && !hasProducedArtifact(store.messages[threadId], (id) => videoForTurn(store, id)?.phase === "done");
       // 子代理委派：只有在嵌套深度上限内才挂出 run_subagent，避免无限派生
