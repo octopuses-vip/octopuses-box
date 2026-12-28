@@ -1,6 +1,6 @@
 import type { Message } from "../app/types";
 import type { ChatMessage, ToolCall } from "../model/client";
-import { journalUpdate, type DurableRequest } from "./journal";
+import { journalUpdate, type DurableRequest, type PrepareGap } from "./journal";
 import { validatePlan, type PlanStep } from "./store";
 
 interface SavedCall {
@@ -104,11 +104,17 @@ export function createCheckpoint(scope: string | null, id: string, cp: RunCheckp
   }
   // 同一微任务批次的并行委派共享一次落盘；开始写入后再到达的变更必须等待下一次提交。
   let scheduled: Promise<void> | undefined;
-  function save(): Promise<void> {
+  let scheduledGap: PrepareGap | undefined;
+  function save(prepareGap?: PrepareGap): Promise<void> {
     if (!scope) return Promise.resolve();
+    scheduledGap = prepareGap;
     return scheduled ??= Promise.resolve().then(async () => {
       scheduled = undefined;
-      try { await journalUpdate(scope, id, { status: 'running', checkpoint: cp }); }
+      const gap = scheduledGap;
+      scheduledGap = undefined;
+      // 队列等待期间并行调用可能返回，不能让前一次无票写入提前带上最终结果。
+      const checkpoint = { ...cp, calls: cp.calls.map(entry => ({ ...entry })) };
+      try { await journalUpdate(scope, id, { status: 'running', checkpoint }, undefined, undefined, gap); }
       catch { throw new CheckpointError('无法保存任务断点，已停止后续操作。请检查缓存目录和剩余空间；已发出的操作可能生效。'); }
     });
   }
@@ -121,7 +127,8 @@ export function createCheckpoint(scope: string | null, id: string, cp: RunCheckp
     },
     uncertain: () => cp.calls.some((entry) => entry.status === "running"),
     async dispatch(calls: ToolCall[], execute: (call: ToolCall) => Promise<ChatMessage>, signal: AbortSignal,
-      snapshot: () => { workspace: string | null; plan?: PlanStep[] }, checkDeadline?: () => void) {
+      snapshot: () => { workspace: string | null; plan?: PlanStep[] }, checkDeadline?: () => void,
+      onResult?: (result: ChatMessage) => PrepareGap | undefined) {
       const batch = calls.map((call): SavedCall => ({ call, status: "pending" }));
       async function skipUndispatched(entry: SavedCall) {
         entry.status = 'skipped';
@@ -154,7 +161,7 @@ export function createCheckpoint(scope: string | null, id: string, cp: RunCheckp
         }
         results.push(result);
         Object.assign(cp, snapshot());
-        await save();
+        await save(onResult?.(result));
       }
       return results;
     },

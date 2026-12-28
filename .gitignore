@@ -53,5 +53,6 @@ update.md
 
 # Generated, platform-matched runtime packaged by prepare:runtime
 /src-tauri/runtime/
+/src-tauri/agent/runtime.mjs
 /.octopuses-host/
 /.octopuses-api/

@@ -75,7 +75,7 @@ export function TaskPanel() {
     </div>}
     {planReady && <div className="plan-ready"><Icon name="clipboard-check" size={14} /><span>计划已准备好 · {task.plan.length} 个步骤</span><button className="quiet-action" onClick={() => { useTaskStore.getState().patch(key, { mode: "execute" }); void run(id, "按已确认的计划开始实施，并验证结果。", [], { implementPlan: true }); }}>按计划实施<Icon name="arrow-up" size={12} /></button></div>}
     {pending.length > 0 && status === "idle" && <details className="recovery-strip">
-      <summary><Icon name="undo" size={14} />{recovering ? "正在处理任务" : `发现 ${pending.length} 个中断任务`}<Icon name="chevron-down" size={11} /></summary>
+      <summary><Icon name="undo" size={14} />{recovering ? "正在处理任务" : `发现 ${pending.length} 个中断任务${pending.some(needsReview) ? " · 待核对" : ""}`}<Icon name="chevron-down" size={11} /></summary>
       <div className="recovery-strip__list">{pending.map((request) => {
         const token = `${key}:${request.id}:${request.revision ?? 0}`;
         const review = request.checkpoint?.version !== 1 || needsReview(request), unknown = unknownCalls(request);

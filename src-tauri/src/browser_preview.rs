@@ -1,5 +1,5 @@
 //! Separate browser WebView without filesystem/IPC capabilities. Explicit selections become data.
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use serde_json::json;
 const ANNOTATE: &str = r#"
 addEventListener('DOMContentLoaded', () => {
@@ -24,7 +24,7 @@ pub async fn browser_preview_open(app: tauri::AppHandle, url: String) -> Result<
             if url.scheme() == "octopuses-annotation" {
                 let fields: std::collections::HashMap<_, _> = url.query_pairs().map(|(k,v)| (k.into_owned(), v.into_owned())).collect();
                 if let Some(text) = fields.get("text").filter(|v| v.len() <= 32000) {
-                    let _ = handle.emit("browser-annotation", json!({ "text": text, "title": fields.get("title"), "url": fields.get("url") }));
+                    let _ = crate::ipc_frame::emit(&handle, "browser-annotation", json!({ "text": text, "title": fields.get("title"), "url": fields.get("url") }));
                 }
                 return false;
             }

@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2ea44f" />
-  <img alt="version" src="https://img.shields.io/badge/version-0.47.116-blue" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.48.0-blue" />
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" />
   <img alt="tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" />
   <img alt="react" src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black" />
@@ -55,6 +55,21 @@ octopuses 面向需要统一管理大模型接入的组织与个人。它把「�
 ---
 
 ## 版本历史
+
+### v0.48.0 · 2026-12-28 · 桌面 Agent 独立运行与 IPC 帧上限
+
+- 现象与根因：逐命令分片会遗漏返回、错误和事件；模型请求虽由 Rust 代理，多轮决策和审批仍依赖 WebContent，重载会丢失执行栈。
+- 传输：桌面主窗口的 Tauri invoke、插件调用和返回（含错误与二进制）按 42 KiB 字节片编码，发送前检查完整请求不超过 60 KiB。可变长应用事件按转义后长度分片。限制不覆盖 WebKit、系统或第三方原生代码直接产生的内部消息。
+- 执行：Rust 监管随包 Node，每次 Agent 运行复用原执行器，模型流和工具回调不经过页面；页面按运行编号接收最新快照、审批和停止，重连不重新执行。应用退出会停止子进程，非 Agent 的本机单轮问答仍在前台。开发与打包需准备内置运行资源并构建运行脚本。
+- 实机验证：macOS 隔离调试实例、本地模拟 SSE 和真实工作区文件。780,000 字节含中文及转义字符的缓存读写一致；第 2 轮结束测试 WebContent 进程，延迟页面接入期间第 3、4 轮收到正确工具结果。两次重连的任务编号及开始时间一致，共 7 轮、6 个文件读取结果，无重复轮次。SQLite 核验 6 条工具记录与最终回答，日志状态 success/completed。未使用生产模型或替换已安装应用。
+- 回归：前端与 Rust 调试构建、架构检查通过。前端 343 项通过，Rust 库串行 315 项通过、12 项忽略。
+
+### v0.47.117 · 2026-12-28 · 限制 WebKit 大消息并修复轮间断点交接
+
+- 现象：工具完成后界面闪屏、中断，重载展示历史子代理的暂停提示。系统报告确认 WebKit 发送消息超限，未锁定具体命令。
+- 修复：上传按命令和全部参数计量，56 KiB 预算外分片并记录上传开始和消费信息；会话、工作区读取、缓存、产物与任务日志复用 26 KiB 快照分片，模型流按转义后字节拆分。
+- 恢复：成功工具批次的断点和票据在原生侧与换页互斥提交。默认选中子会话时优先定位同项目存在中断用户任务的相关父会话，无有效票据不自动重放。
+- 验证：前端构建、架构检查和 340 项前端测试通过；Rust 库串行测试 308 通过、12 忽略。未在实际安装包复现验证，执行引擎仍依赖渲染进程。
 
 ### v0.47.116 · 2026-12-26 · 区分请求耗尽与工具失败，分片读取任务日志
 

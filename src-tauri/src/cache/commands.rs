@@ -98,7 +98,8 @@ pub fn cache_append(
 /// 读取一个缓存文件（开发者 Jan）：路径校验与写入共用同一套规则
 #[tauri::command]
 pub fn cache_read(path: String, relative: String) -> Result<String, String> {
-    read_file(Path::new(&path), &relative)
+    let text = read_file(Path::new(&path), &relative)?;
+    super::journal::begin_read(serde_json::to_string(&text).map_err(|e| e.to_string())?, 1)
 }
 
 /// 清理缓存（开发者 Jan）：scope 指定清理范围（如 temp），未知范围会被拒绝
@@ -113,15 +114,18 @@ pub fn cache_clear(path: String, scope: String) -> Result<CacheInfo, String> {
 pub fn artifact_write(
     dir: String,
     name: String,
-    contents: String,
+    contents: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<ArtifactWriteResult, String> {
+    let contents = crate::ipc_upload::resolve("artifact_write", contents, upload_id)?;
     write_artifact(Path::new(&dir), &name, &contents)
 }
 
 /// 读取文本产物（开发者 Jan）：供「文件」tab 的富预览取原文
 #[tauri::command]
 pub fn artifact_read(dir: String, name: String) -> Result<String, String> {
-    read_artifact(Path::new(&dir), &name)
+    let text = read_artifact(Path::new(&dir), &name)?;
+    super::journal::begin_read(serde_json::to_string(&text).map_err(|e| e.to_string())?, 1)
 }
 
 /// 写入二进制产物：`data` 为 base64 编码的文件内容（前端从图像接口直接拿到 base64，无需二次编码）
@@ -129,8 +133,10 @@ pub fn artifact_read(dir: String, name: String) -> Result<String, String> {
 pub fn artifact_write_bytes(
     dir: String,
     name: String,
-    data: String,
+    data: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<ArtifactWriteResult, String> {
+    let data = crate::ipc_upload::resolve("artifact_write_bytes", data, upload_id)?;
     let bytes = base64_decode(&data)?;
     write_artifact_bytes(Path::new(&dir), &name, &bytes)
 }
@@ -139,7 +145,8 @@ pub fn artifact_write_bytes(
 #[tauri::command]
 pub fn artifact_read_bytes(dir: String, name: String) -> Result<String, String> {
     let bytes = read_artifact_bytes(Path::new(&dir), &name)?;
-    Ok(base64_encode(&bytes))
+    let text = base64_encode(&bytes);
+    super::journal::begin_read(serde_json::to_string(&text).map_err(|e| e.to_string())?, 1)
 }
 
 /// 列出目标目录下的全部产物（开发者 Jan）：目录不存在时返回空列表，首次进入会话不报错

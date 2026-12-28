@@ -79,8 +79,9 @@ fn entries(data: &str) -> Result<Vec<(Header, &RawValue)>, String> {
         .collect()
 }
 
-const INLINE_BYTES: usize = 128 * 1024;
-const CHUNK_BYTES: usize = 60 * 1024;
+// JSON 文本内的引号与反斜线在返回时会再次转义，留出一倍空间及封装余量。
+const CHUNK_BYTES: usize = 26 * 1024;
+const INLINE_BYTES: usize = CHUNK_BYTES;
 const TOTAL_BYTES: usize = 128 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(120);
 const INVALID: &str = "任务日志快照无效或已过期";
@@ -101,7 +102,7 @@ fn snapshots() -> MutexGuard<'static, Reads> {
 }
 
 /// 小结果仍返回数组文本；大结果仅传清单，后续读取不再访问磁盘。
-fn begin_read(response: String, records: usize) -> Result<String, String> {
+pub(crate) fn begin_read(response: String, records: usize) -> Result<String, String> {
     let bytes = response.len();
     if bytes <= INLINE_BYTES {
         return Ok(response);
@@ -136,7 +137,7 @@ fn begin_read(response: String, records: usize) -> Result<String, String> {
     );
     drop(reads);
     crate::trace::write(&format!(
-        "IPC journal_read chunked bytes={bytes} records={records}"
+        "IPC snapshot bytes={bytes} records={records}"
     ));
     Ok(serde_json::json!({"readId": id, "bytes": bytes}).to_string())
 }
@@ -237,14 +238,26 @@ fn replace(root: &Path, contents: &str, expected: Option<u64>) -> Result<(), Str
 
 #[tauri::command]
 pub async fn journal_replace(
+    window: tauri::WebviewWindow,
     path: String,
     expected: Option<u64>,
     contents: Option<String>,
     upload_id: Option<String>,
+    gap: Option<crate::run_tickets::GapTicket>,
 ) -> Result<(), String> {
+    let gap = gap.filter(|_| window.label() == crate::tray::MAIN_WINDOW);
+    if let Some(ticket) = &gap {
+        ticket.begin();
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        let contents = crate::ipc_upload::resolve("journal_replace", contents, upload_id)?;
-        replace(Path::new(&path), &contents, expected)
+        let write = || {
+            let contents = crate::ipc_upload::resolve("journal_replace", contents, upload_id)?;
+            replace(Path::new(&path), &contents, expected)
+        };
+        match gap {
+            Some(ticket) => ticket.commit(write),
+            None => write(),
+        }
     })
     .await
     .map_err(|e| e.to_string())?

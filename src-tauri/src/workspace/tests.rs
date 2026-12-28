@@ -44,14 +44,15 @@ async fn search_code_scopes_generated_files() {
             path.map(str::to_owned),
         )
     };
-    let matches = search(None).await.unwrap();
+    let matches: Vec<serde_json::Value> = serde_json::from_str(&search(None).await.unwrap()).unwrap();
     assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].path, "src/Main.java");
-    assert_eq!(matches[0].line, 2);
+    assert_eq!(matches[0]["path"], "src/Main.java");
+    assert_eq!(matches[0]["line"], 2);
     for path in ["module/output", ".maven-dev"] {
-        let matches = search(Some(path)).await.unwrap();
+        let matches: Vec<serde_json::Value> =
+            serde_json::from_str(&search(Some(path)).await.unwrap()).unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].path, format!("{path}/Main.java"));
+        assert_eq!(matches[0]["path"], format!("{path}/Main.java"));
     }
     assert!(search(Some("..")).await.is_err());
     assert!(search(Some("src/Main.java")).await.is_err());

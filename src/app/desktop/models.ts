@@ -56,8 +56,8 @@ export async function listenModelStream(
   handler: (event: ModelStreamEvent) => void,
 ): Promise<() => void> {
   if (!isDesktopRuntime()) return () => { };
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<ModelStreamEvent>("model-stream", (event) => handler(event.payload));
+  const { listenFramed } = await import("./ipcEvent");
+  return listenFramed<ModelStreamEvent>("model-stream", (event) => handler(event.payload));
 }
 
 /**

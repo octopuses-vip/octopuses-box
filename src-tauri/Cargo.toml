@@ -1,6 +1,6 @@
 [package]
 name = "octopuses"
-version = "0.47.116"
+version = "0.48.0"
 description = "Cross-platform AI workspace for conversations, knowledge and engineering tools"
 authors = ["octopuses-vip"]
 license = "MIT"

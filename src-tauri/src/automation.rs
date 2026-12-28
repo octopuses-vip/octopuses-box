@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -194,7 +194,7 @@ pub fn start(app: AppHandle) {
             .as_millis() as u64;
         let events = app.state::<AutomationSchedulerState>().take_due(now);
         for event in events {
-            let _ = app.emit("automation-due", event);
+            let _ = crate::ipc_frame::emit(&app, "automation-due", event);
         }
         thread::sleep(TICK_INTERVAL);
     });

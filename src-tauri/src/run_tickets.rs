@@ -5,6 +5,7 @@ use std::time::Instant;
 
 #[derive(Default)]
 struct Tickets {
+    pending: std::collections::HashSet<String>,
     active: HashMap<String, String>,
     interrupted: HashMap<String, (Instant, String)>,
 }
@@ -12,6 +13,7 @@ struct Tickets {
 impl Tickets {
     /// 同一次执行只保留最新断点；取消也撤销尚未领取的交接。
     fn set(&mut self, key: String, ticket: Option<String>) {
+        self.pending.remove(&key);
         self.interrupted.remove(&key);
         self.active.remove(&key);
         if let Some(value) = ticket.filter(|s| !s.is_empty() && s.len() <= 2048) {
@@ -23,6 +25,7 @@ impl Tickets {
 
     /// 仅换页事件能把运行中的票据变成可领取状态。
     fn interrupt(&mut self, now: Instant) {
+        self.pending.clear();
         self.interrupted.clear();
         for (key, value) in self.active.drain() {
             self.interrupted.insert(key, (now, value));
@@ -42,6 +45,30 @@ static TICKETS: LazyLock<Mutex<Tickets>> = LazyLock::new(Mutex::default);
 
 fn tickets() -> MutexGuard<'static, Tickets> {
     TICKETS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[derive(serde::Deserialize)]
+pub struct GapTicket {
+    key: String,
+    ticket: String,
+}
+
+impl GapTicket {
+    /// 在进入阻塞队列前标记，取消或换页后不能再登记迟到的票据。
+    pub(crate) fn begin(&self) {
+        tickets().pending.insert(self.key.clone());
+    }
+
+    /// 日志提交和登记与主窗口换页互斥；写入失败不发票。
+    pub(crate) fn commit(self, write: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let mut state = tickets();
+        let pending = state.pending.remove(&self.key);
+        write()?;
+        if pending {
+            state.set(self.key, Some(self.ticket));
+        }
+        Ok(())
+    }
 }
 
 /// 主窗口登记或撤销已保存的安全断点。
@@ -65,6 +92,38 @@ pub(crate) fn take() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_commit_registers_only_live_successful_results() {
+        let gap = || GapTicket {
+            key: "run".into(),
+            ticket: "result".into(),
+        };
+        gap().begin();
+        assert!(gap().commit(|| Err("conflict".into())).is_err());
+        main_page_started();
+        assert!(take().is_empty());
+        gap().begin();
+        tickets().set("run".into(), None);
+        gap().commit(|| Ok(())).unwrap();
+        main_page_started();
+        assert!(take().is_empty());
+        gap().begin();
+        main_page_started();
+        gap().commit(|| Ok(())).unwrap();
+        main_page_started();
+        assert!(take().is_empty());
+        gap().begin();
+        gap()
+            .commit(|| {
+                assert!(TICKETS.try_lock().is_err());
+                Ok(())
+            })
+            .unwrap();
+        main_page_started();
+        assert_eq!(take(), ["result"]);
+        assert!(take().is_empty());
+    }
 
     #[test]
     fn only_latest_live_checkpoint_is_handed_over_once() {

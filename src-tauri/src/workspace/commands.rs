@@ -65,6 +65,10 @@ pub async fn workspace_read_file(
     })
     .await
     .map_err(|error| format!("读取文件失败：{error}"))?
+    .and_then(|body| {
+        let json = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+        crate::cache::journal::begin_read(json, 1)
+    })
 }
 
 pub(super) fn validate_write_size(path: &Path, content: &str) -> Result<(), String> {
@@ -102,8 +106,10 @@ pub async fn workspace_write_file(
     thread_id: String,
     run_id: String,
     path: String,
-    content: String,
+    content: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<WorkspaceWriteResult, String> {
+    let content = crate::ipc_upload::resolve("workspace_write_file", content, upload_id)?;
     if thread_id.trim().is_empty() || run_id.trim().is_empty() {
         return Err("threadId 与 runId 不能为空".to_string());
     }
@@ -150,8 +156,10 @@ pub async fn workspace_apply_patch(
     project_path: String,
     thread_id: String,
     run_id: String,
-    patch: String,
+    patch: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<WorkspacePatchResult, String> {
+    let patch = crate::ipc_upload::resolve("workspace_apply_patch", patch, upload_id)?;
     if thread_id.trim().is_empty() || run_id.trim().is_empty() {
         return Err("threadId 与 runId 不能为空".to_string());
     }
@@ -229,7 +237,7 @@ pub async fn workspace_search_code(
     query: String,
     limit: Option<usize>,
     path: Option<String>,
-) -> Result<Vec<SearchMatch>, String> {
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (root, dir) = resolve_path(&project_path, path.as_deref().unwrap_or("."), false)?;
         if !dir.is_dir() {
@@ -242,9 +250,10 @@ pub async fn workspace_search_code(
         let limit = limit
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .clamp(1, MAX_SEARCH_LIMIT);
-        let mut matches = Vec::new();
+        let mut matches = Vec::<SearchMatch>::new();
         search_dir(&root, &dir, query, limit, &mut matches)?;
-        Ok(matches)
+        let json = serde_json::to_string(&matches).map_err(|e| e.to_string())?;
+        crate::cache::journal::begin_read(json, matches.len())
     })
     .await
     .map_err(|error| format!("搜索代码失败：{error}"))?
@@ -271,7 +280,7 @@ pub async fn workspace_test_runner(
     approved: bool,
     sandbox_enabled: Option<bool>,
     allow_network: Option<bool>,
-) -> Result<crate::shell::ShellResult, String> {
+) -> Result<String, String> {
     let policy = classify_command(&command, trust_read_only);
     match policy.decision {
         CommandDecision::Deny => return Err(policy.reason),
@@ -288,7 +297,9 @@ pub async fn workspace_test_runner(
         allow_network: allow_network.unwrap_or(true),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        crate::shell::run_sandboxed(&command, Some(&root), timeout, &root, options)
+        let result = crate::shell::run_sandboxed(&command, Some(&root), timeout, &root, options)?;
+        let json = serde_json::to_string(&result).map_err(|e| e.to_string())?;
+        crate::cache::journal::begin_read(json, 1)
     })
     .await
     .map_err(|error| format!("执行验证命令失败：{error}"))?

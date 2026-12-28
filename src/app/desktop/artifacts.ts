@@ -112,12 +112,8 @@ export async function writeArtifact(
     saveBrowserCache();
     return new TextEncoder().encode(content).length;
   }
-  const { invoke } = await import("@tauri-apps/api/core");
-  const info = await invoke<{ path: string; bytes: number }>("artifact_write", {
-    dir,
-    name: fileName,
-    contents: content,
-  });
+  const { invokeWithUpload } = await import('./ipcUpload');
+  const info = await invokeWithUpload<{ bytes: number }>('artifact_write', { dir, name: fileName }, 'contents', content);
   return info.bytes;
 }
 
@@ -130,8 +126,8 @@ export async function readArtifact(dir: string | null, name: string): Promise<st
     if (value === undefined) throw new Error(`产物不存在：${fileName}`);
     return value;
   }
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<string>("artifact_read", { dir, name: fileName });
+  const { readSnapshot } = await import('./ipcRead');
+  return readSnapshot('artifact_read', { dir, name: fileName }, '文本产物');
 }
 
 /**
@@ -152,12 +148,8 @@ export async function writeArtifactBytes(
     memoryArtifactTime.set(key, Math.floor(Date.now() / 1000));
     return base64ByteLength(base64);
   }
-  const { invoke } = await import("@tauri-apps/api/core");
-  const info = await invoke<{ path: string; bytes: number }>("artifact_write_bytes", {
-    dir,
-    name: fileName,
-    data: base64,
-  });
+  const { invokeWithUpload } = await import('./ipcUpload');
+  const info = await invokeWithUpload<{ bytes: number }>('artifact_write_bytes', { dir, name: fileName }, 'data', base64);
   return info.bytes;
 }
 
@@ -173,8 +165,8 @@ export async function readArtifactBytes(
     if (value === undefined) throw new Error(`产物不存在：${fileName}`);
     return decodeBase64(value);
   }
-  const { invoke } = await import("@tauri-apps/api/core");
-  const encoded = await invoke<string>("artifact_read_bytes", { dir, name: fileName });
+  const { readSnapshot } = await import('./ipcRead');
+  const encoded = await readSnapshot<string>('artifact_read_bytes', { dir, name: fileName }, '二进制产物');
   return decodeBase64(encoded);
 }
 

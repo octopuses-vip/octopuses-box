@@ -30,11 +30,11 @@ export async function fingerprint(scope: string, id: string, threadId: string, p
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** 只为已落盘且没有未决工具的断点生成票据。轮间续跑保留上一轮已完成的正文。 */
+/** 只为没有未决工具的断点生成票据；登记必须在断点落盘后。 */
 export async function savedTicket(scope: string, id: string, threadId: string, prompt: string, cp: RunCheckpoint,
   config: { modelId: string; url: string }, partial?: { answerId: string; reasoningId: string }) {
   const budget = cp.budget;
-  if (!budget || useSessionPersistence.getState().exitRequested ||
+  if (!budget || budget.permission !== permissionModeOf(threadId) || useSessionPersistence.getState().exitRequested ||
       cp.calls.some(c => c.status !== 'returned' && c.status !== 'skipped')) return;
   const hash = await fingerprint(scope, id, threadId, prompt, cp, config);
   if (!hash || useSessionPersistence.getState().exitRequested) return;
@@ -52,9 +52,17 @@ export function gapTicket(runId: string, signal: AbortSignal) {
     try { await setRunTicket(runId, ticket); }
     catch (error) { logCacheEvent('agent.reload.disabled', String(error)); }
   }
-  const clear = () => update(null);
+  let clearing: Promise<void> | undefined;
+  const clear = () => registered ? (clearing = update(null)) : clearing;
   signal.addEventListener('abort', clear, { once: true });
   return {
+    /** 预留撤销能力；由原生在日志写成功后登记，不另发注册请求。 */
+    prepare(ticket?: string) {
+      const valid = () => !signal.aborted && !useSessionPersistence.getState().exitRequested;
+      if (!ticket || !valid()) return;
+      registered = true;
+      return { key: runId, ticket: JSON.stringify({ ...JSON.parse(ticket), gap: true }), valid };
+    },
     async register(ticket?: string) {
       if (signal.aborted || useSessionPersistence.getState().exitRequested || !ticket) return clear();
       await update(JSON.stringify({ ...JSON.parse(ticket), gap: true }));

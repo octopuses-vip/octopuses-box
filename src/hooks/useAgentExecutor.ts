@@ -661,29 +661,46 @@ export function createAgentExecutor(
         if (task.mode === "plan" || !task.plan.length) return undefined;
         return ownsPlan || task.plan !== initialPlan ? task.plan : undefined;
       };
-      const dispatch = (calls: ToolCall[]) => dispatchOrdered(calls, async current => {
-        const [message] = await checkpoint.dispatch([current], (call) => {
-          if (!valid()) throw new CheckpointError("会话状态已变化，未执行工具。");
-          return awaitWithAbort(executeToolCall(call), toolController.signal);
-        }, controller.signal, () => ({ workspace: effectiveWorkspacePath(useAppStore.getState(), threadId), plan: activePlan() }), () => {
-          if (Date.now() >= deadline) throw new RoundFailure('timeBudget', '已达到运行时长上限，未派发剩余工具。');
+      /** 只在整轮全部返回时交接；并行委派按原调用顺序判定是否停滞。 */
+      const dispatch = (calls: ToolCall[]) => {
+        const completed = new Map<ToolCall, ChatMessage>();
+        return dispatchOrdered(calls, async current => {
+          const [message] = await checkpoint.dispatch([current], (call) => {
+            if (!valid()) throw new CheckpointError("会话状态已变化，未执行工具。");
+            return awaitWithAbort(executeToolCall(call), toolController.signal);
+          }, controller.signal, () => ({ workspace: effectiveWorkspacePath(useAppStore.getState(), threadId), plan: activePlan() }), () => {
+            if (Date.now() >= deadline) throw new RoundFailure('timeBudget', '已达到运行时长上限，未派发剩余工具。');
+          }, result => {
+            if (current.function.name.trim() === ASK_USER_TOOL_NAME) return;
+            completed.set(current, result);
+            if (completed.size !== calls.length) return;
+            for (const call of calls) {
+              const content = completed.get(call)!.content;
+              toolProgress.record(call, outcomes.get(call) === true, typeof content === 'string' ? truncateToolOutput(content) : String(content));
+            }
+            if (!toolProgress.reason && calls.every(call => outcomes.get(call))) {
+              return async checkpoint => gap.prepare(await prepareCheckpoint(checkpoint));
+            }
+          });
+          return message;
         });
-        return message;
-      });
+      };
 
       const gap = gapTicket(runId, controller.signal);
-      /** 仅在断点写入成功之后交接；模型流和轮间共用同一套环境指纹。 */
-      const publishCheckpoint = async (partial?: { answerId: string; reasoningId: string }) => {
+      /** 模型流和轮间共用指纹，先确认会话已落盘。 */
+      const prepareCheckpoint = async (cp: RunCheckpoint, partial?: { answerId: string; reasoningId: string }) => {
         if (!isDesktopRuntime() || !cachePath || !active?.durable || active.source !== 'user' || thread.parentThreadId || !valid()) return;
         try {
-          if (!partial || snapshot.budget?.round === 0) await sessionWrites(cachePath).flush();
-          const ticket = await savedTicket(cachePath, active.id, threadId, prompt, snapshot, config, partial);
-          await gap.register(ticket);
-          return ticket;
+          if (!partial || cp.budget?.round === 0) await sessionWrites(cachePath).flush();
+          return await savedTicket(cachePath, active.id, threadId, prompt, cp, config, partial);
         } catch (error) {
-          await gap.clear();
           logCacheEvent('agent.reload.disabled', String(error));
         }
+      };
+      const publishCheckpoint = async (partial?: { answerId: string; reasoningId: string }) => {
+        const ticket = await prepareCheckpoint(snapshot, partial);
+        await gap.register(ticket);
+        return ticket;
       };
       const maxToolRounds = store.maxToolRounds;
       const maxRunDurationSecs = store.maxRunDurationSecs;
@@ -990,10 +1007,6 @@ export function createAgentExecutor(
           });
           const returned = (await dispatch(result.toolCalls)).map(m => typeof m.content === 'string'
             ? { ...m, content: truncateToolOutput(m.content) } : m);
-          returned.forEach((message, index) => {
-            const call = result.toolCalls[index];
-            toolProgress.record(call, outcomes.get(call) === true, String(message.content));
-          });
           if (compactThreshold && budget.threshold) {
             const remaining = meter.messageBudget(budget.threshold) - estimateChatMessagesTokens(conversation);
             limitToolResults(returned, Math.max(128, remaining));
@@ -1004,7 +1017,6 @@ export function createAgentExecutor(
             await checkpoint.save();
             break;
           }
-          await publishCheckpoint();
           if (controller.signal.aborted) {
             finish(threadId, prompt, "aborted", "userInterrupted");
             logCacheEvent("agent.run.aborted", threadId);

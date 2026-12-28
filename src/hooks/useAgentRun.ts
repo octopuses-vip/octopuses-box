@@ -19,6 +19,8 @@ import type {
  */
 import { AgentRequest, AgentRunOptions, AgentRunOutcome, persistRunSnapshot, runSlot, enqueueRequest, stopThreadRun } from "./useAgentRunShared";
 import { createAgentExecutor } from "./useAgentExecutor";
+import { isDesktopRuntime } from '../app/desktop/runtime';
+import { desktopExecute } from './desktopAgent';
 import { useMemo } from "react";
 export * from "./useAgentRunShared";
 /** Agent 运行 Hook：暴露排队、执行与中断入口（开发者 Jan）。 */
@@ -44,7 +46,12 @@ export function useAgentRun() {
     stopThreadRun(target);
   }, []);
 
-  const execute = useMemo(() => createAgentExecutor(persistFinish), [persistFinish]);
+  const execute = useMemo(() => {
+    const foreground = createAgentExecutor(persistFinish);
+    // 本机单轮问答只支持前台，不启动具备远程模型和工具能力的进程。
+    return (...args: Parameters<typeof foreground>) => typeof document !== 'undefined' && isDesktopRuntime() && !runSlot(args[0]).active?.localBinding
+      ? desktopExecute(...args) : foreground(...args);
+  }, [persistFinish]);
   const run = useCallback(
     (
       threadId: string,

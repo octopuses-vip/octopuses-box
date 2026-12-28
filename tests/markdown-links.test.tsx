@@ -57,7 +57,7 @@ test("冷启动会话能从正文链接选中准确的 HTML，失效链接给出
     if (command === "artifact_list") return [{ ...htmlFile, name: "other.html", modifiedAt: 2 }, htmlFile];
     if (command === "artifact_read") {
       assert.equal((args as { name: string }).name, htmlFile.name);
-      return page;
+      return JSON.stringify(page);
     }
     assert.fail(`unexpected ${command}`);
   });

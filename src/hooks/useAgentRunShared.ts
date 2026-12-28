@@ -465,6 +465,10 @@ async function drainThread(threadId: string, execute: AgentExecutor): Promise<vo
     }
   } catch (error) {
     if (slot.abort?.signal.aborted) outcome = "aborted";
+    else {
+      detail = error instanceof Error ? error.message : String(error);
+      useAppStore.getState().showNotice(`任务执行失败：${detail}`);
+    }
     // 用户请求的异常此前在这里被静默吞掉（既不落库也不提示），界面表现为「发出去没反应」；
     // 统一留一条运行日志，避免同类问题再次无迹可查。
     logCacheEvent(

@@ -40,9 +40,10 @@ export async function nativeAudioSource(file: AudioFile, signal?: AbortSignal): 
   const release = async () => { await invoke("audio_stage_release", { id }); };
   try {
     await invoke("audio_stage_create", { id, name: file.name, size: file.size });
-    for (let offset = 0; offset < file.size; offset += 1024 * 1024) {
+    const chunkBytes = 39 * 1024; // Base64 后为 52 KiB。
+    for (let offset = 0; offset < file.size; offset += chunkBytes) {
       signal?.throwIfAborted();
-      const bytes = new Uint8Array(await file.slice(offset, offset + 1024 * 1024).arrayBuffer());
+      const bytes = new Uint8Array(await file.slice(offset, offset + chunkBytes).arrayBuffer());
       const blocks: string[] = [];
       for (let i = 0; i < bytes.length; i += 0x8000) blocks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)));
       signal?.throwIfAborted();

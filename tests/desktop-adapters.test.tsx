@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { clearCache, initCacheDir, readCacheFile, writeCacheFile } from "../src/app/desktop/cache";
 import { writeArtifact, readArtifact, writeArtifactBytes, readArtifactBytes, listArtifacts } from "../src/app/desktop/artifacts";
-import { ensureSessionDb, saveStoredConversation, getStoredConversation, listStoredConversations, deleteStoredConversation, type StoredConversation } from "../src/app/desktop/sessions";
+import { mockIPC, clearMocks } from "@tauri-apps/api/mocks";
+import { ensureSessionDb, saveStoredConversation, getStoredConversation, listStoredConversations, loadStoredConversations, deleteStoredConversation, type StoredConversation } from "../src/app/desktop/sessions";
 import { listParallelBatches } from "../src/app/desktop/parallel";
 import { flushAutomationWrites, persistAutomations } from "../src/app/state/automations";
 import { useAppStore } from "../src/app/state";
@@ -46,6 +47,39 @@ test("浏览器适配层跨模块读写文本和二进制产物，按范围清�
   assert.equal((await listArtifacts(output)).length, 2);
   await clearCache(root, "all");
   assert.deepEqual(await listArtifacts(output), []);
+});
+
+test("桌面会话列表、单条与全量历史共用分片，未命中仍返回 null", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
+  const row = { id: "large", contextSummary: "中文𠮷\\\"".repeat(20_000), messages: [] };
+  let bytes = Buffer.alloc(0);
+  const calls: string[] = [];
+  try {
+    mockIPC((command, raw) => {
+      const args = raw as Record<string, unknown>;
+      if (command === "journal_read_chunk") {
+        const offset = Number(args.offset);
+        let end = Math.min(offset + 26 * 1024, bytes.length);
+        while ((bytes[end] & 0xc0) === 0x80) end--;
+        return bytes.toString("utf8", offset, end);
+      }
+      calls.push(command);
+      assert.equal(args.cacheDir, "/sessions");
+      if (args.id === "missing") return "null";
+      bytes = Buffer.from(JSON.stringify(args.id ? row : [row]));
+      return JSON.stringify({ readId: command, bytes: bytes.length });
+    });
+    assert.deepEqual(await listStoredConversations("/sessions"), [row]);
+    assert.deepEqual(await getStoredConversation("/sessions", row.id), row);
+    assert.deepEqual(await loadStoredConversations("/sessions"), [row]);
+    assert.equal(await getStoredConversation("/sessions", "missing"), null);
+    assert.deepEqual(calls, ["session_db_list", "session_db_get", "session_db_load", "session_db_get"]);
+  } finally {
+    clearMocks();
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
 });
 
 test("浏览器会话镜像按缓存目录隔离，列表摘要不影响完整正文", async () => {

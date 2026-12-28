@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL: usize = 128 * 1024 * 1024;
-const CHUNK_BYTES: usize = 96 * 1024;
+const CHUNK_BYTES: usize = 56 * 1024;
 const TTL: Duration = Duration::from_secs(120);
 const INVALID: &str = "IPC 上传无效或已过期";
 
@@ -36,8 +36,14 @@ pub fn ipc_upload_begin(command: String, bytes: usize) -> Result<String, String>
         command.as_str(),
         "model_stream"
             | "session_db_save"
+            | "session_db_import_legacy"
             | "cache_write_atomic"
             | "journal_replace"
+            | "workspace_apply_patch"
+            | "workspace_write_file"
+            | "artifact_write"
+            | "artifact_write_bytes"
+            | "audio_checkpoint_save"
             | "cache_write"
             | "cache_append"
     ) || !(1..=MAX_BYTES).contains(&bytes)
@@ -64,6 +70,7 @@ pub fn ipc_upload_begin(command: String, bytes: usize) -> Result<String, String>
         RandomState::new().hash_one(0),
         RandomState::new().hash_one(1)
     );
+    crate::trace::write(&format!("IPC begin command={command} bytes={bytes}"));
     entries.insert(
         id.clone(),
         Upload {
@@ -83,7 +90,7 @@ pub fn ipc_upload_append(upload_id: String, index: usize, chunk: String) -> Resu
     let mut entries = pending();
     let entry = entries.get_mut(&upload_id).ok_or(INVALID)?;
     if index != entry.chunks
-        || index >= 1024
+        || index >= MAX_BYTES / (CHUNK_BYTES / 4) + 1
         || chunk.is_empty()
         || chunk.len() > CHUNK_BYTES
         || entry.json.len() + chunk.len() > entry.bytes
