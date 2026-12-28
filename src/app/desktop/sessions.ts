@@ -137,8 +137,8 @@ export async function ensureSessionDb(cachePath: string | null): Promise<Session
 /** 函数级说明（开发者 Jan）：执行 importLegacySessions 的单一职责，并返回可供调用方继续处理的结果。 */
 export async function importLegacySessions(cachePath: string, records: StoredConversation[]): Promise<void> {
   if (isDesktopRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("session_db_import_legacy", { cacheDir: cachePath, conversations: records });
+    const { invokeWithUpload } = await import("./ipcUpload");
+    await invokeWithUpload<void>("session_db_import_legacy", { cacheDir: cachePath }, "conversations", records);
     return;
   }
   const state = readBrowserSessionDb(cachePath);
@@ -152,22 +152,22 @@ export async function loadStoredConversations(
 ): Promise<StoredConversation[]> {
   if (!cachePath) return [];
   if (!isDesktopRuntime()) return Object.values(readBrowserSessionDb(cachePath).conversations);
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<StoredConversation[]>("session_db_load", { cacheDir: cachePath });
+  const { readSnapshot } = await import("./ipcRead");
+  return readSnapshot<StoredConversation[]>("session_db_load", { cacheDir: cachePath }, "会话历史");
 }
 
-/** 保存单个会话（会话 + 消息 + 片段），后端在一个事务里 upsert 并清理本次未出现的旧行 */
+/** 只读取会话元数据，不加载消息正文。 */
 export async function listStoredConversations(cachePath: string): Promise<StoredConversation[]> {
   if (!isDesktopRuntime()) return Object.values(readBrowserSessionDb(cachePath).conversations).map((record) => ({ ...record, messages: [] }));
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke("session_db_list", { cacheDir: cachePath });
+  const { readSnapshot } = await import("./ipcRead");
+  return readSnapshot<StoredConversation[]>("session_db_list", { cacheDir: cachePath }, "会话列表");
 }
 
 /** 函数级说明（开发者 Jan）：执行 getStoredConversation 的单一职责，并返回可供调用方继续处理的结果。 */
 export async function getStoredConversation(cachePath: string, id: string): Promise<StoredConversation | null> {
   if (!isDesktopRuntime()) return readBrowserSessionDb(cachePath).conversations[id] ?? null;
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke("session_db_get", { cacheDir: cachePath, id });
+  const { readSnapshot } = await import("./ipcRead");
+  return readSnapshot<StoredConversation | null>("session_db_get", { cacheDir: cachePath, id }, "会话详情");
 }
 
 /** 函数级说明（开发者 Jan）：执行 saveStoredConversation 的单一职责，并返回可供调用方继续处理的结果。 */

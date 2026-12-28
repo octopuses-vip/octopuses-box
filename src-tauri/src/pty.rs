@@ -11,7 +11,7 @@ use std::thread;
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 32;
@@ -218,7 +218,7 @@ fn resolved_shell() -> String {
 
 /// 向前端推送一条 PTY 事件（开发者 Jan）：窗口已关闭等发送失败的情况直接忽略，不打断终端读取
 fn emit(app: &AppHandle, event: PtyEvent) {
-    let _ = app.emit("pty-event", event);
+    let _ = crate::ipc_frame::emit(app, "pty-event", event);
 }
 
 /// 创建一个持久 PTY 终端会话（开发者 Jan），返回会话信息。

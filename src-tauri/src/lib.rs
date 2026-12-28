@@ -1,3 +1,4 @@
+mod agent_runtime;
 mod agents;
 mod audio;
 mod audio_segments;
@@ -27,6 +28,7 @@ mod mcp_http;
 mod office;
 mod model_proxy;
 mod ipc_upload;
+mod ipc_frame;
 mod run_tickets;
 mod video;
 mod parallel;
@@ -132,7 +134,14 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_os::init())
+        .invoke_system(include_str!("ipc_frame.js"))
         .invoke_handler(tauri::generate_handler![
+            ipc_frame::ipc_frame,
+            agent_runtime::agent_start,
+            agent_runtime::agent_list,
+            agent_runtime::agent_poll,
+            agent_runtime::agent_signal,
+            agent_runtime::agent_ack,
             browser_preview::browser_preview_open,
             companion::integration_paths,
             companion::prepare_container,
@@ -373,6 +382,7 @@ fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             }
         }
         RunEvent::Exit => {
+            agent_runtime::stop_children();
             companion::stop_children();
             trace::write("进程退出 Exit");
         }

@@ -15,6 +15,7 @@ import {
   loadLegacyConversations,
   NEW_SESSION_TITLE,
   NEW_TASK_TITLE,
+  restoredSelection,
   userMessage,
 } from "../sessions";
 
@@ -100,6 +101,7 @@ export const createSessionsSlice: StoreSlice<
   restoreSessions: async () => {
     if (get().sessionsRestored || get().sessionsRestoring || !get().cachePath) return;
     const scope = get().cachePath!;
+    const { activeThreadId, activeProjectId: initialProject } = get();
     set({ sessionsRestoreError: null, sessionsRestoring: true });
     try {
       const cachePath = get().cachePath;
@@ -119,7 +121,8 @@ export const createSessionsSlice: StoreSlice<
         threads.push(restored.thread);
       }
       // 库里没有任何会话时保持空态：无当前会话，也不强行指向某个项目
-      const active = threads[0];
+      const active = await restoredSelection(scope, threads);
+      if (get().cachePath !== scope) return;
       const sessionLoadErrors: Record<string, string | undefined> = {};
       if (active) {
         try {
@@ -137,11 +140,12 @@ export const createSessionsSlice: StoreSlice<
         active && !isStandaloneThread(active)
           ? resolveProjectId(projects, active.projectId)
           : STANDALONE_PROJECT_ID;
+      // 恢复期间用户已切换项目或会话时，不能用旧的默认选择覆盖其操作。
+      const switched = get().activeThreadId !== activeThreadId || get().activeProjectId !== initialProject;
       set({
         threads,
-        messages,
-        activeThreadId: active?.id ?? "",
-        activeProjectId,
+        messages: switched ? { ...messages, ...get().messages } : messages,
+        ...(!switched && { activeThreadId: active?.id ?? "", activeProjectId }),
         sessionsRestored: true,
         sessionLoadErrors,
       });

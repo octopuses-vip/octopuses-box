@@ -151,16 +151,70 @@ async fn list_is_metadata_only_and_get_returns_only_selected_conversation() {
         record.messages.push(message(&format!("{id}-m"), "assistant", 0, None, vec![item(&format!("{id}-i"), 0, "text", r#"{"text":"完整历史"}"#)]));
         save(&root, &record).unwrap();
     }
-    let summaries = session_db_list(root.to_string_lossy().into()).await.unwrap();
+    let summaries: Vec<StoredConversation> = serde_json::from_str(
+        &session_db_list(root.to_string_lossy().into()).await.unwrap(),
+    ).unwrap();
     assert_eq!(summaries.len(), 2);
     assert!(summaries.iter().all(|c| c.messages.is_empty()));
-    let selected = session_db_get(root.to_string_lossy().into(), "one".into()).await.unwrap().unwrap();
+    let selected: StoredConversation = serde_json::from_str(
+        &session_db_get(root.to_string_lossy().into(), "one".into()).await.unwrap(),
+    ).unwrap();
     assert_eq!(selected.id, "one");
     assert_eq!(selected.messages.len(), 1);
     assert!(selected.messages[0].items[0].payload.contains("完整历史"));
-    assert!(session_db_get(root.to_string_lossy().into(), "missing".into()).await.unwrap().is_none());
+    assert_eq!(session_db_get(root.to_string_lossy().into(), "missing".into()).await.unwrap(), "null");
     assert_eq!(load(&root).unwrap().iter().map(|c| c.messages.len()).sum::<usize>(), 2);
     fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn large_session_reads_round_trip_metadata_and_message_snapshots() {
+    let root = scratch("chunked-history");
+    let path = root.to_string_lossy().to_string();
+    let mut record = conversation("large", 1, 2);
+    record.context_summary = "历史𠮷\"\\".repeat(20_000);
+    let payload = serde_json::json!({"text": record.context_summary}).to_string();
+    record.messages.push(message("m", "assistant", 0, None, vec![item("i", 0, "text", &payload)]));
+    let json = serde_json::to_string(&[&record]).unwrap();
+    let upload = crate::ipc_upload::ipc_upload_begin("session_db_import_legacy".into(), json.len()).unwrap();
+    let mut offset = 0;
+    let mut index = 0;
+    while offset < json.len() {
+        let mut end = (offset + 26 * 1024).min(json.len());
+        while !json.is_char_boundary(end) {
+            end -= 1;
+        }
+        crate::ipc_upload::ipc_upload_append(upload.clone(), index, json[offset..end].into()).unwrap();
+        offset = end;
+        index += 1;
+    }
+    session_db_import_legacy(path.clone(), None, Some(upload)).await.unwrap();
+    let list = session_db_list(path.clone()).await.unwrap();
+    let get = session_db_get(path.clone(), record.id.clone()).await.unwrap();
+    let all = session_db_load(path).await.unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    for (manifest, single, metadata) in [(list, false, true), (get, true, false), (all, false, false)] {
+        let info: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let id = info["readId"].as_str().unwrap();
+        let bytes = info["bytes"].as_u64().unwrap() as usize;
+        let mut data = String::new();
+        while data.len() < bytes {
+            let chunk = crate::cache::journal::journal_read_chunk(id.into(), data.len()).unwrap();
+            assert!(!chunk.is_empty());
+            assert!(serde_json::to_vec(&chunk).unwrap().len() < 60 * 1024);
+            data.push_str(&chunk);
+        }
+        assert_eq!(data.len(), bytes);
+        let result: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let row = if single { &result } else { &result[0] };
+        assert_eq!(row["contextSummary"], record.context_summary);
+        if metadata {
+            assert_eq!(row["messages"], serde_json::json!([]));
+        } else {
+            assert_eq!(row["messages"][0]["items"][0]["payload"], payload);
+        }
+    }
 }
 
 #[tokio::test]
@@ -180,7 +234,7 @@ async fn benchmark_metadata_versus_full_history() {
     let full_ms = begin.elapsed().as_secs_f64() * 1000.0;
     let full_bytes = serde_json::to_vec(&all).unwrap().len();
     let begin = std::time::Instant::now();
-    let summaries = session_db_list(root.to_string_lossy().into()).await.unwrap();
+    let summaries = read_conversations(&root, None, false).unwrap();
     let summary_ms = begin.elapsed().as_secs_f64() * 1000.0;
     let summary_bytes = serde_json::to_vec(&summaries).unwrap().len();
     assert_eq!(all.iter().map(|c| c.messages.len()).sum::<usize>(), 10_000);

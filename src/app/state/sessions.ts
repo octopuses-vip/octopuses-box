@@ -1,6 +1,7 @@
 /** 状态辅助层：sessions。不依赖 Store 实例，调用方显式传入上下文。 */
 import { DEFAULT_PERMISSION_MODE } from "../../approval/permission";
 import { parseSources, toStoredConversation } from "../../cache/sessionDb";
+import { pendingRequests, type DurableRequest } from "../../tasks/journal";
 import { parseContextEntries } from "../../context/attach";
 import { readCacheFile } from "../desktop/cache";
 import { type StoredConversation } from "../desktop/sessions";
@@ -8,6 +9,41 @@ import { nextId } from "../ids";
 import { type MessageAttachment, type Message, type Thread, type ReviewComment } from "../types";
 
 export const loadingSessions = new Map<string, Promise<void>>();
+
+/**
+ * @description 仅为启动时默认选中的子会话查找同项目祖先的用户断点，不领取票据或触发续跑。
+ * @author Jan
+ * @date 2026-12-28
+ * @param scope 当前缓存目录
+ * @param threads 按创建时间倒序的会话索引
+ * @return 最近更新的中断任务所属会话，无匹配时保留原选择
+ */
+export async function restoredSelection(scope: string, threads: Thread[]): Promise<Thread | undefined> {
+  const initial = threads[0];
+  if (!initial?.parentThreadId) return initial;
+  const byId = new Map(threads.map(thread => [thread.id, thread]));
+  const ancestors = new Set<string>([initial.id]);
+  let parentId: string | null = initial.parentThreadId;
+  while (parentId) {
+    const parent = byId.get(parentId);
+    if (!parent || ancestors.has(parentId) || parent.projectId !== initial.projectId) return initial;
+    ancestors.add(parentId);
+    parentId = parent.parentThreadId;
+  }
+  ancestors.delete(initial.id);
+  let latest: DurableRequest | undefined;
+  for (const id of ancestors) {
+    // 只读取相关会话；日志异常不应阻塞会话库恢复。
+    const records = await pendingRequests(scope, id).catch(() => []);
+    for (const request of records) {
+      if (!request.id || request.status !== "running" || request.source !== "user" || request.offline || !request.checkpoint) continue;
+      const timestamp = request.updatedAt ?? request.createdAt;
+      const previous = latest?.updatedAt ?? latest?.createdAt ?? -Infinity;
+      if (!latest || timestamp > previous || (timestamp === previous && request.id > latest.id)) latest = request;
+    }
+  }
+  return latest ? byId.get(latest.threadId) : initial;
+}
 
 /**
  * 构造一条用户消息（开发者 Jan）。

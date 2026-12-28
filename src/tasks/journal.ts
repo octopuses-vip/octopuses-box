@@ -62,8 +62,11 @@ async function readRecords(scope: string, id?: string, pendingOnly = false, thre
   return records;
 }
 
+export type PrepareGap = (checkpoint: RunCheckpoint) => Promise<{ key: string; ticket: string; valid: () => boolean } | undefined>;
+
 /** Compare revisions inside the same serialized write as the claim, never trusting a stale panel. */
-export function journalUpdate(scope: string | null, id: string, patch: Partial<DurableRequest>, expected?: number, beforeCommit?: () => Promise<void>): Promise<void> {
+export function journalUpdate(scope: string | null, id: string, patch: Partial<DurableRequest>, expected?: number,
+  beforeCommit?: () => Promise<void>, prepareGap?: PrepareGap): Promise<void> {
   if (!scope) return Promise.resolve();
   const task = (queues.get(scope) ?? Promise.resolve()).catch(() => {}).then(async () => {
     await beforeCommit?.();
@@ -73,6 +76,11 @@ export function journalUpdate(scope: string | null, id: string, patch: Partial<D
       throw new Error("任务状态已变化，请刷新后重试。");
     }
     const now = Date.now();
+    if (old && (old.status === 'success' || old.status === 'recovered') &&
+        (patch.status === 'success' || patch.status === 'recovered') && old.stopReason === patch.stopReason) {
+      for (const listener of listeners) listener(scope);
+      return;
+    }
     const record = { ...old, ...patch, id, revision: (old?.revision ?? 0) + 1, updatedAt: now } as DurableRequest;
     if (!record.threadId) {
       if (patch.checkpoint) throw new Error('任务记录不存在，断点未写入。');
@@ -87,7 +95,14 @@ export function journalUpdate(scope: string | null, id: string, patch: Partial<D
     }
     if (isDesktopRuntime()) {
       const { invokeWithUpload } = await import('../app/desktop/ipcUpload');
-      await invokeWithUpload<void>('journal_replace', { path: scope, expected: old ? old.revision ?? 0 : null }, 'contents', JSON.stringify(record));
+      const contents = JSON.stringify(record);
+      const gap = old?.status === 'running' && record.status === 'running' && record.source === 'user' && !record.offline && record.checkpoint
+        ? await prepareGap?.(record.checkpoint) : undefined;
+      await invokeWithUpload<void>('journal_replace', {
+        path: scope, expected: old ? old.revision ?? 0 : null,
+        // 分片上传期间可能取消；最终 IPC 仍保存工具结果，但不再交接。
+        get gap() { return gap?.valid() ? { key: gap.key, ticket: gap.ticket } : undefined; },
+      }, 'contents', contents);
     } else {
       const all = [...records.filter((r) => r.id !== id), record];
       const pending = all.filter(isPending);

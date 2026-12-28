@@ -3,7 +3,7 @@ import { writeCacheFile } from "../app/desktop/cache";
 import { selectThreadSources } from "../app/storeSelectors";
 import { useAppStore } from "../app/state";
 import { sessionSnapshot } from "./conversationSnapshot";
-import { sessionWrites, flushSessionWrites, useSessionPersistence } from "./sessionPersistence";
+import { agentMirrors, sessionWrites, flushSessionWrites, useSessionPersistence } from "./sessionPersistence";
 import { stopAllThreadRuns } from "../hooks/useAgentRun";
 
 /** Bounded snapshots; failed writes/deletions survive view and scope changes. */
@@ -24,6 +24,7 @@ export function useCacheSync() {
           if (thread !== previous.get(thread.id) || state.messages[thread.id] !== before.messages[thread.id]) {
             if (thread === previous.get(thread.id) && before.messages[thread.id] === undefined) continue;
             const messages = state.messages[thread.id];
+            if (messages !== before.messages[thread.id] && agentMirrors.has(messages)) continue;
             queue.put(thread.id, () => sessionSnapshot(cachePath, thread, messages));
           }
         }

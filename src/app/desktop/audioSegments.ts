@@ -9,8 +9,8 @@ import { writeCacheFile } from "./cache";
 /** Native checkpoints use atomic replacement; browser preview retains its existing cache adapter. */
 export async function writeAudioCheckpoint(cachePath: string, key: string, contents: string): Promise<void> {
   if (!isDesktopRuntime()) return writeCacheFile(cachePath, `temp/audio-transcriptions/${key}.json`, contents);
-  const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("audio_checkpoint_save", { cachePath, key, contents });
+  const { invokeWithUpload } = await import('./ipcUpload');
+  await invokeWithUpload<void>('audio_checkpoint_save', { cachePath, key }, 'contents', contents);
 }
 
 export interface PreparedAudio { id: string; count: number }

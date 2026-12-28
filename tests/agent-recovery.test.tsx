@@ -1,5 +1,5 @@
 import { stopAllThreadRuns } from "../src/hooks/useAgentRun";
-import { fingerprint, recoverStreams, savedTicket } from "../src/tasks/reload";
+import { fingerprint, gapTicket, recoverStreams, savedTicket } from "../src/tasks/reload";
 import { pruneConversationForEmergency } from "../src/context/compact";
 import { sessionWrites } from "../src/cache/sessionPersistence";
 import assert from "node:assert/strict";
@@ -69,6 +69,59 @@ test("轮间只续接已落盘工具结果；流内票据优先且不回退到�
   assert.equal(f.requests.length, 3);
   assert.equal(f.requests.at(-1)!.messages.filter(m => m.role === 'tool' && m.tool_call_id === 'plan-1').length, 1);
   assert.deepEqual(await f.pending(), []);
+});
+
+test('工具结果与轮间票据同次提交，意图、非用户、取消和权限不匹配均不发票', async t => {
+  const f = fixture(t, incomplete);
+  await f.run();
+  const [record] = await f.pending();
+  record.status = 'running';
+  const cp = record.checkpoint!;
+  const ticketFor = (snapshot: RunCheckpoint) => savedTicket(f.scope, record.id, f.id, record.prompt, snapshot, useAppStore.getState().modelConfig!);
+  assert.equal(await ticketFor({ ...cp, budget: { ...cp.budget!, permission: 'changed' } }), undefined);
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  const writes: any[] = [];
+  const revoked: string[] = [];
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: {
+    async invoke(cmd: string, args: any) {
+      if (cmd === 'journal_read') return JSON.stringify([record]);
+      if (cmd === 'journal_replace') {
+        writes.push(args);
+        Object.assign(record, JSON.parse(args.contents));
+        return;
+      }
+      if (cmd === 'set_run_ticket' && args.ticket === null) { revoked.push(args.key); return; }
+      assert.fail(cmd);
+    },
+  } } });
+  const controller = new AbortController();
+  const gap = gapTicket('run', controller.signal);
+  const guard = createCheckpoint(f.scope, record.id, cp);
+  const dispatch = () => guard.dispatch([{ id: `call-${writes.length}`, type: 'function', function: { name: 'read_file', arguments: '{}' } }],
+    async () => ({ role: 'tool', content: 'result' }), controller.signal, () => ({ workspace: null }), undefined,
+    () => async snapshot => gap.prepare(await ticketFor(snapshot)));
+  await dispatch();
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].gap, undefined);
+  assert.equal(writes[1].gap.key, 'run');
+  const ticket = JSON.parse(writes[1].gap.ticket);
+  assert.equal(ticket.gap, true);
+  assert.equal(ticket.hash, await fingerprint(f.scope, record.id, f.id, record.prompt, record.checkpoint!));
+  assert.equal(record.checkpoint!.calls.at(-1)?.result, 'result');
+  await gap.clear();
+  record.source = 'automation';
+  await dispatch();
+  assert.equal(writes.at(-1).gap, undefined);
+  record.source = 'user';
+  await dispatch();
+  controller.abort();
+  await gap.close();
+  assert.deepEqual(revoked, ['run', 'run']);
+  assert.equal(gap.prepare(writes[1].gap.ticket), undefined);
 });
 
 test("退出等待日志落盘，保留断点，不误判为用户停止", async t => {

@@ -3,6 +3,8 @@ import type { StoredConversation } from "../app/desktop/sessions";
 import { saveStoredConversation, deleteStoredConversation } from "./sessionRepository";
 import { WriteQueue, type WriteStatus } from "./writeQueue";
 
+/** Jan：执行器镜像由 Node 持久化，页面订阅器不能再把旧帧写回数据库。 */
+export const agentMirrors = new WeakSet<import('../app/types').Message[]>();
 const queues = new Map<string, WriteQueue<() => StoredConversation | Promise<StoredConversation>>>();
 const statuses = new Map<string, WriteStatus>();
 export const useSessionPersistence = create<WriteStatus & { exitRequested: boolean }>(() => ({ pending: 0, saving: false, error: null, exitRequested: false }));

@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import { takeInterruptedStreams } from "../app/desktop/models";
 import { recoverStreams } from "./reload";
+import { attachAgents } from '../hooks/desktopAgent';
+import { isDesktopRuntime } from '../app/desktop/runtime';
 import { useAppStore } from "../app/state";
 import { useAgentRun, threadRuns } from "../hooks/useAgentRun";
 import { changeGoal, taskKey, taskState, useTaskStore } from "./store";
@@ -10,6 +12,9 @@ const recovered = new Set<string>();
 export function GoalWorker() {
   const { run, resume } = useAgentRun(); const ready = useAppStore((s) => s.sessionsRestored); const scope = useAppStore((s) => s.cachePath);
   const error = useAppStore(s => s.sessionsRestoreError);
+  useEffect(() => {
+    if (ready && !error && scope && isDesktopRuntime()) void attachAgents(scope).catch(e => useAppStore.getState().showNotice(`无法连接后台任务：${String(e)}`));
+  }, [ready, scope, error]);
   // 会话和模型并行加载，连接尚未就绪时不要消耗仅有的一次交接机会。
   const modelReady = useAppStore(s => s.modelConfigStatus === "ready");
   useEffect(() => {

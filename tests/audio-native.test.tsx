@@ -27,7 +27,7 @@ test("自动选择 Qwen3-ASR 的原生路径支持 GB 文件、失败续传、�
     mockIPC((cmd, raw) => {
       const args = raw as Record<string, unknown>;
       if (cmd === "audio_inspect") return file;
-      if (cmd === "cache_read") return stored.get(args.relative as string) ?? null;
+      if (cmd === "cache_read") return JSON.stringify(stored.get(args.relative as string) ?? null);
       if (cmd === "audio_checkpoint_save") { stored.set(`temp/audio-transcriptions/${args.key}.json`, args.contents as string); return; }
       if (cmd === "audio_release") { releases.push(args.preparedId as string); return; }
       if (cmd === "model_abort") return;
@@ -86,7 +86,7 @@ test("剪贴板导入按 1 MiB 传输，禁止读取整文件，取消后清理�
       if (cmd === "audio_stage_create") { assert.equal(args.size, blob.size); bytes = 0; return; }
       if (cmd === "audio_stage_append") {
         const chunk = atob(args.encoded as string);
-        assert(chunk.length <= 1024 * 1024);
+        assert(Buffer.byteLength(JSON.stringify(args)) < 60 * 1024);
         assert.equal(args.offset, bytes);
         bytes += chunk.length; appends++;
         stop?.abort(); return;
@@ -97,13 +97,13 @@ test("剪贴板导入按 1 MiB 传输，禁止读取整文件，取消后清理�
     });
     const prepared = await nativeAudioSource(blob);
     assert.equal(bytes, blob.size);
-    assert.equal(appends, 3);
+    assert.equal(appends, Math.ceil(blob.size / (39 * 1024)));
     await prepared.release();
     assert.equal(releases, 1);
     stop = new AbortController();
     await assert.rejects(nativeAudioSource(blob, stop.signal), { name: "AbortError" });
     assert.equal(releases, 2);
-    assert.equal(bytes, 1024 * 1024);
+    assert.equal(bytes, 39 * 1024);
   } finally { clearMocks(); if (previous) globalThis.window = previous; else Reflect.deleteProperty(globalThis, "window"); }
 });
 

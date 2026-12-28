@@ -72,6 +72,6 @@ export async function listenPtyEvents(
   handler: (event: PtyEvent) => void,
 ): Promise<() => void> {
   requireDesktopPty();
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<PtyEvent>("pty-event", (event) => handler(event.payload));
+  const { listenFramed } = await import("./ipcEvent");
+  return listenFramed<PtyEvent>("pty-event", (event) => handler(event.payload));
 }

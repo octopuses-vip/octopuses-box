@@ -20,25 +20,46 @@ macro_rules! blocking {
     };
 }
 
-#[tauri::command]
-/// 函数级说明（开发者 Jan）：执行 session_db_list 的单一职责，并返回可供调用方继续处理的结果。
-pub async fn session_db_list(cache_dir: String) -> Result<Vec<StoredConversation>, String> {
-    blocking!(read_conversations(Path::new(&cache_dir), None, false))
+/// 在 SQLite 后台线程生成一次读取快照，后续分片不再重复查库。
+fn session_snapshot(rows: Vec<StoredConversation>, single: bool) -> Result<String, String> {
+    let json = if single {
+        serde_json::to_string(&rows.first())
+    } else {
+        serde_json::to_string(&rows)
+    }
+    .map_err(|error| format!("序列化会话失败: {error}"))?;
+    crate::cache::journal::begin_read(json, rows.len())
 }
 
+/// 仅读取会话元数据，消息列表保持为空。
 #[tauri::command]
-/// 函数级说明（开发者 Jan）：执行 session_db_get 的单一职责，并返回可供调用方继续处理的结果。
-pub async fn session_db_get(cache_dir: String, id: String) -> Result<Option<StoredConversation>, String> {
-    blocking!(read_conversations(Path::new(&cache_dir), Some(&id), true).map(|list| list.into_iter().next()))
+pub async fn session_db_list(cache_dir: String) -> Result<String, String> {
+    blocking!({
+        let rows = read_conversations(Path::new(&cache_dir), None, false)?;
+        session_snapshot(rows, false)
+    })
 }
 
+/// 按主键读取会话及消息，不存在时返回 JSON null。
 #[tauri::command]
-/// 函数级说明（开发者 Jan）：执行 session_db_import_legacy 的单一职责，并返回可供调用方继续处理的结果。
+pub async fn session_db_get(cache_dir: String, id: String) -> Result<String, String> {
+    blocking!({
+        let rows = read_conversations(Path::new(&cache_dir), Some(&id), true)?;
+        session_snapshot(rows, true)
+    })
+}
+
+/// 在事务开始前完整解析旧会话，上传不完整时不写入迁移标记。
+#[tauri::command]
 pub async fn session_db_import_legacy(
     cache_dir: String,
-    conversations: Vec<StoredConversation>,
+    conversations: Option<Vec<StoredConversation>>,
+    upload_id: Option<String>,
 ) -> Result<(), String> {
-    blocking!(import_legacy(Path::new(&cache_dir), &conversations))
+    blocking!({
+        let conversations = crate::ipc_upload::resolve("session_db_import_legacy", conversations, upload_id)?;
+        import_legacy(Path::new(&cache_dir), &conversations)
+    })
 }
 
 /// 确保会话库就绪（目录 / 库不存在则创建并建表）
@@ -49,8 +70,8 @@ pub async fn session_db_ensure(cache_dir: String) -> Result<SessionDbInfo, Strin
 
 /// 全量读取会话库
 #[tauri::command]
-pub async fn session_db_load(cache_dir: String) -> Result<Vec<StoredConversation>, String> {
-    blocking!(load(Path::new(&cache_dir)))
+pub async fn session_db_load(cache_dir: String) -> Result<String, String> {
+    blocking!(session_snapshot(load(Path::new(&cache_dir))?, false))
 }
 
 /// 保存单个会话到会话库

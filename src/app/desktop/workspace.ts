@@ -19,8 +19,8 @@ export async function readWorkspaceFile(
   limit?: number,
 ): Promise<string> {
   requireDesktopWorkspace();
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<string>("workspace_read_file", { projectPath, path, offset, limit });
+  const { readSnapshot } = await import('./ipcRead');
+  return readSnapshot('workspace_read_file', { projectPath, path, offset, limit }, '文件内容');
 }
 
 /** 写入工作区内的文件（开发者 Jan）：必须带 threadId / runId，后端据此登记检查点并回传 checkpointId */
@@ -33,15 +33,8 @@ export async function writeWorkspaceFile(
   content: string,
 ): Promise<{ path: string; bytes: number; checkpointId: string }> {
   requireDesktopWorkspace();
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<{ path: string; bytes: number; checkpointId: string }>("workspace_write_file", {
-    cachePath,
-    projectPath,
-    threadId,
-    runId,
-    path,
-    content,
-  });
+  const { invokeWithUpload } = await import('./ipcUpload');
+  return invokeWithUpload('workspace_write_file', { cachePath, projectPath, threadId, runId, path }, 'content', content);
 }
 
 /** 对工作区应用一份 unified diff 补丁（开发者 Jan）：与写入共用同一套检查点机制，撤销时能一并回滚本轮新增与修改 */
@@ -53,14 +46,8 @@ export async function applyWorkspacePatch(
   patch: string,
 ): Promise<{ files: string[]; checkpointId: string }> {
   requireDesktopWorkspace();
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<{ files: string[]; checkpointId: string }>("workspace_apply_patch", {
-    cachePath,
-    projectPath,
-    threadId,
-    runId,
-    patch,
-  });
+  const { invokeWithUpload } = await import('./ipcUpload');
+  return invokeWithUpload('workspace_apply_patch', { cachePath, projectPath, threadId, runId }, 'patch', patch);
 }
 
 export interface WorkspaceSearchMatch {
@@ -77,8 +64,8 @@ export async function searchWorkspaceCode(
   path?: string,
 ): Promise<WorkspaceSearchMatch[]> {
   requireDesktopWorkspace();
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<WorkspaceSearchMatch[]>("workspace_search_code", { projectPath, query, limit, path });
+  const { readSnapshot } = await import('./ipcRead');
+  return readSnapshot('workspace_search_code', { projectPath, query, limit, path }, '代码搜索');
 }
 
 export interface WorkspaceRuleFile {
@@ -133,8 +120,8 @@ export async function runWorkspaceTests(
   sandbox?: { enabled: boolean; allowNetwork: boolean },
 ): Promise<ShellResult> {
   requireDesktopWorkspace();
-  const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<ShellResult>("workspace_test_runner", {
+  const { readSnapshot } = await import('./ipcRead');
+  return readSnapshot<ShellResult>('workspace_test_runner', {
     projectPath,
     command,
     timeoutSecs,
@@ -142,7 +129,7 @@ export async function runWorkspaceTests(
     approved,
     sandboxEnabled: sandbox?.enabled ?? null,
     allowNetwork: sandbox?.allowNetwork ?? null,
-  });
+  }, '验证命令结果');
 }
 
 /** 回滚到某个检查点（开发者 Jan）：把本轮改动过的文件恢复成写入前的原样，返回实际恢复的文件清单 */

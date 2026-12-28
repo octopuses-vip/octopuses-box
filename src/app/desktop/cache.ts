@@ -223,8 +223,8 @@ export async function readCacheFile(root: string, relative: string): Promise<str
     return memoryCache.get(`${root}/${relative}`) ?? null;
   }
   try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return await invoke<string>("cache_read", { path: root, relative });
+    const { readSnapshot } = await import('./ipcRead');
+    return await readSnapshot<string>('cache_read', { path: root, relative }, '缓存内容');
   } catch {
     // 首次启动时文件尚不存在，属于正常情况，交由调用方回落到默认状态
     return null;

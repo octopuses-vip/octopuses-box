@@ -15,7 +15,7 @@ use futures::channel::oneshot;
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::client_api::client_for;
 
@@ -150,13 +150,58 @@ fn event<'a>(kind: &'a str, request_id: &'a str) -> StreamEvent<'a> {
     }
 }
 
+// 请求 id 最坏转义占 3 KiB，另留 1 KiB 给事件字段与 Tauri 封装。
+const MAX_REQUEST_ID_BYTES: usize = 512;
+const STREAM_FIELD_BYTES: usize = 56 * 1024;
+
+/// 按 serde_json 字符串转义后的字节数取前缀，不在 UTF-8 字符内部切分。
+fn stream_prefix(text: &str) -> usize {
+    let mut remaining = STREAM_FIELD_BYTES;
+    for (index, ch) in text.char_indices() {
+        let size = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            '\x00'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if size > remaining {
+            return index;
+        }
+        remaining -= size;
+    }
+    text.len()
+}
+
+/// SSE 只切传输边界；错误终态只能发送一次，保留状态码与可容纳的诊断前缀。
+fn bounded_events<'a>(mut item: StreamEvent<'a>, mut send: impl FnMut(StreamEvent<'a>)) {
+    if let Some(text) = item.text.take() {
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let (part, tail) = rest.split_at(stream_prefix(rest));
+            let mut chunk = event("chunk", item.request_id);
+            chunk.text = Some(part.to_owned());
+            send(chunk);
+            rest = tail;
+        }
+        return;
+    }
+    if let Some(detail) = item.body.as_mut().or(item.message.as_mut()) {
+        detail.truncate(stream_prefix(detail));
+    }
+    send(item);
+}
+
 /// 发送一个流式事件；窗口已销毁等情况下发送失败不影响请求本身
 fn emit(app: &AppHandle, event: StreamEvent<'_>) {
     // 先注销再发布终态，避免工具已经交给前端时仍被判为等待模型。
     if event.kind != "chunk" {
         app.state::<ModelProxyState>().finish(event.request_id);
     }
-    let _ = app.emit(STREAM_EVENT, event);
+    if crate::agent_runtime::forward_event(event.request_id, &event) {
+        return;
+    }
+    bounded_events(event, |part| {
+        let _ = crate::ipc_frame::emit(app, STREAM_EVENT, part);
+    });
 }
 
 /// 发送一个传输层错误事件
@@ -215,8 +260,15 @@ pub async fn model_stream(
     reload_ticket: Option<String>,
     window: tauri::WebviewWindow,
 ) -> Result<(), String> {
+    if request_id.len() > MAX_REQUEST_ID_BYTES {
+        return Err("模型请求编号过长".into());
+    }
     let cancel = app.state::<ModelProxyState>().begin_stream(
-        &request_id, reload_ticket.filter(|_| window.label() == crate::tray::MAIN_WINDOW),
+        &request_id,
+        reload_ticket.filter(|_| {
+            window.label() == crate::tray::MAIN_WINDOW
+                && !crate::agent_runtime::owns_stream(&request_id)
+        }),
     );
     // 先登记取消句柄，再解析大包；解析失败也走统一注销路径。
     let result = match crate::ipc_upload::resolve("model_stream", payload, upload_id) {
@@ -500,6 +552,39 @@ fn fetch_error(stage: &str, error: reqwest::Error) -> String {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn bounded_events_preserve_sse_and_limit_serialized_terminals() {
+        let id = "\x01".repeat(MAX_REQUEST_ID_BYTES);
+        let text = "data: {\"正文\":\"界𠮷\\\"}\r\n\r\n\x01\t".repeat(10_000);
+        let mut chunk = event("chunk", &id);
+        chunk.text = Some(text.clone());
+        let mut result = String::new();
+        bounded_events(chunk, |part| {
+            assert_eq!(part.request_id, id);
+            assert_eq!(part.kind, "chunk");
+            assert!(serde_json::to_vec(&part).unwrap().len() < 60 * 1024);
+            result.push_str(&part.text.unwrap());
+        });
+        assert_eq!(result, text);
+        for kind in ["httpError", "error"] {
+            let mut failed = event(kind, &id);
+            if kind == "httpError" {
+                failed.status = Some(502);
+                failed.body = Some(text.clone());
+            } else {
+                failed.message = Some(text.clone());
+            }
+            let mut count = 0;
+            bounded_events(failed, |part| {
+                count += 1;
+                assert_eq!(part.kind, kind);
+                assert!(serde_json::to_vec(&part).unwrap().len() < 60 * 1024);
+                assert!(text.starts_with(&part.body.or(part.message).unwrap()));
+            });
+            assert_eq!(count, 1);
+        }
+    }
 
     /// Reproduce servers that send headers but leave the body pending indefinitely.
     async fn stalled_body_server() -> (String, oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {

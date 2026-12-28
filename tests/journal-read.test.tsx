@@ -24,7 +24,7 @@ test('journal_read keeps small responses inline and reconstructs large UTF-8 sna
     assert.equal(busy, false);
     busy = true;
     await Promise.resolve();
-    let end = Math.min(offset + 60 * 1024, data.length);
+    let end = Math.min(offset + 26 * 1024, data.length);
     while ((data[end] & 0xc0) === 0x80) end--;
     const chunk = data.toString('utf8', offset, end);
     offset = end;

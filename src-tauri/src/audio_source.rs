@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs::File, io::Write, path::Path, sync::Mutex, time::UNIX_EPOCH};
 
-const STAGE_CHUNK_BYTES: usize = 1024 * 1024;
+const STAGE_CHUNK_BYTES: usize = 39 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -260,8 +260,10 @@ pub fn audio_stage_release(
 pub fn audio_checkpoint_save(
     cache_path: String,
     key: String,
-    contents: String,
+    contents: Option<String>,
+    upload_id: Option<String>,
 ) -> Result<(), String> {
+    let contents = crate::ipc_upload::resolve("audio_checkpoint_save", contents, upload_id)?;
     if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("转写进度标识无效".into());
     }
@@ -326,13 +328,15 @@ mod tests {
         audio_checkpoint_save(
             root.clone(),
             key.clone(),
-            r#"{"count":2,"texts":["first",null]}"#.into(),
+            Some(r#"{"count":2,"texts":["first",null]}"#.into()),
+            None,
         )
         .unwrap();
         audio_checkpoint_save(
             root.clone(),
             key.clone(),
-            r#"{"count":2,"texts":["first","second"]}"#.into(),
+            Some(r#"{"count":2,"texts":["first","second"]}"#.into()),
+            None,
         )
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(
@@ -345,7 +349,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value["texts"][1], "second");
-        assert!(audio_checkpoint_save(root, "../../escape".into(), "{}".into()).is_err());
+        assert!(audio_checkpoint_save(root, "../../escape".into(), Some("{}".into()), None).is_err());
     }
 
     #[test]

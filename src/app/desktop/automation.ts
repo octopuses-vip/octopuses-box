@@ -35,8 +35,8 @@ export async function listenAutomationDue(
   handler: (event: AutomationDueEvent) => void,
 ): Promise<() => void> {
   if (!isDesktopRuntime()) return () => { };
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<AutomationDueEvent>("automation-due", (event) => handler(event.payload));
+  const { listenFramed } = await import("./ipcEvent");
+  return listenFramed<AutomationDueEvent>("automation-due", (event) => handler(event.payload));
 }
 
 /* ============================ 后台定时项（LaunchAgent） ============================ */
