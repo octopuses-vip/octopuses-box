@@ -23,7 +23,7 @@ export async function fingerprint(scope: string, id: string, threadId: string, p
   if (original && (original.modelId !== config.modelId || original.url !== config.url)) return null;
   const data = JSON.stringify([scope, id, threadId, prompt, cp, permissionModeOf(threadId), task.mode,
     state.model, config.modelId, config.url, state.maxToolRounds, state.maxRunDurationSecs, state.maxRunTokens,
-    state.modelRetryCount, state.contextCompactThresholdTokens, state.contextOutputReserveTokens,
+    state.modelRetryCount, state.documentMode, state.contextCompactThresholdTokens, state.contextOutputReserveTokens,
     config.contextWindowTokens, config.maxInputTokens,
     requestBudget(config, state.contextCompactThresholdTokens, state.contextOutputReserveTokens).manual]);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data));

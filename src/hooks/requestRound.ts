@@ -1,7 +1,8 @@
 import type { RunStopReason } from "../app/types";
 import { estimateChatMessageTokens } from "../context/compact";
 import type { TreeBudget } from "./treeBudget";
-import { HttpError, StreamResponseError, isContextOverflow, type StreamChatResult } from "../model/client";
+import { HttpError, PdfVisionRejected, StreamResponseError, isContextOverflow, type StreamChatResult } from "../model/client";
+import { DocumentRequestError } from "../model/documentRequests";
 
 export class RoundFailure extends Error {
   constructor(readonly reason: RunStopReason, message: string) { super(message); }
@@ -26,9 +27,12 @@ function delay(ms: number, signal: AbortSignal) {
   });
 }
 
-/** Only send() is retried. Tool dispatch, journal writes and user decisions never enter this loop. */
+/** 重发只调用 send()，不重放工具或用户决定。 */
 export async function requestRound(options: {
   send: (signal: AbortSignal, treeOutputLimit: number) => Promise<StreamChatResult>;
+  /** 仅在原件被明确拒绝时调用一次；成功后走正常的预算预占与请求流程。 */
+  prepareDocumentText?: (signal: AbortSignal) => Promise<boolean>;
+  preparePdfOcr?: (signal: AbortSignal) => Promise<boolean>;
   treeBudget?: TreeBudget;
   outputReserve?: number;
   text: () => string;
@@ -48,6 +52,8 @@ export async function requestRound(options: {
   onOverflow?: () => void;
 }) {
   const { signal, retries, deadline } = options;
+  let changedFormat = false;
+  let triedOcr = false;
   let attempted = options.state?.attempted ?? 0;
   let rescues = options.state?.rescues ?? 0;
   // 旧断点只有重试计数；已发生重试时保守计入首次请求。
@@ -63,8 +69,8 @@ export async function requestRound(options: {
     if (options.state) options.state.totalAttempts = sent;
     const remaining = deadline - Date.now();
     const timeout = remaining <= 2_147_483_647 ? AbortSignal.timeout(Math.max(0, Math.ceil(remaining))) : null;
+    const requestSignal = timeout ? AbortSignal.any([signal, timeout]) : signal;
     try {
-      const requestSignal = timeout ? AbortSignal.any([signal, timeout]) : signal;
       const result = await options.send(requestSignal, reservation?.outputLimit ?? Infinity);
       reservation?.settle(result.usage?.totalTokens || input + estimateChatMessageTokens({
         role: "assistant", content: options.text(), tool_calls: result.toolCalls,
@@ -88,6 +94,25 @@ export async function requestRound(options: {
       options.clear();
       const detail = error instanceof Error ? error.message : String(error);
       const { reason, retry } = classify(error);
+      const prepare: typeof options.prepareDocumentText = error instanceof PdfVisionRejected && !triedOcr ? options.preparePdfOcr
+        : !changedFormat && (error instanceof HttpError || error instanceof StreamResponseError) && error.documentUnsupported
+          ? options.prepareDocumentText : undefined;
+      if (prepare && sent < maxAttempts && options.treeBudget?.remainingRequests !== 0) {
+        if (error instanceof PdfVisionRejected) triedOcr = true;
+        try {
+          changedFormat = await prepare(requestSignal);
+          requestSignal.throwIfAborted();
+        } catch (cause) {
+          if (signal.aborted) throw signal.reason;
+          if (Date.now() >= deadline || timeout?.aborted) throw new RoundFailure("timeBudget", "已达到单次运行时长上限，已停止文档转换或分批读取。");
+          if (cause instanceof DocumentRequestError) throw new RoundFailure(reason, cause.message);
+          throw cause;
+        }
+        if (changedFormat) {
+          await options.onRetry?.();
+          continue;
+        }
+      }
       if (isContextOverflow(error)) {
         options.onOverflow?.();
         const before = options.measure?.();

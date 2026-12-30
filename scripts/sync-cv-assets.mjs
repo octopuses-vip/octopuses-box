@@ -20,7 +20,8 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 /** 项目根目录：脚本位于 `<root>/scripts/` 下 */
@@ -32,6 +33,8 @@ const FORCE = process.argv.includes("--force");
 
 /** OCR 需要打包的语言包（与 src/cv/registry.ts 中的语言表保持一致） */
 const OCR_LANGUAGES = ["chi_sim", "eng"];
+const requireWorker = createRequire(createRequire(import.meta.url).resolve("tesseract.js"));
+const coreDir = dirname(requireWorker.resolve("tesseract.js-core/package.json"));
 
 /**
  * 从 `node_modules` 复制资产的规则。
@@ -82,10 +85,12 @@ function listFiles(dir) {
 }
 
 /** 按规则把 node_modules 里的资产复制到 `public/cv/`，返回已落地的文件名 */
-function copyFromModules() {
+function copyFromModules(ocrOnly = false) {
   const copied = [];
   for (const rule of COPY_RULES) {
-    const sourceDir = join(MODULES_DIR, ...rule.from);
+    if (ocrOnly && rule.from[0] === "onnxruntime-web") continue;
+    // 从 worker 出发解析 core，避免提升依赖或旧 node_modules 导致 WASM 版本不匹配。
+    const sourceDir = rule.from[0] === "tesseract.js-core" ? coreDir : join(MODULES_DIR, ...rule.from);
     const matched = listFiles(sourceDir).filter((file) => rule.include.test(file.split(/[\\/]/).pop()));
     if (matched.length === 0) {
       throw new Error(`未在 ${rule.from.join("/")} 下找到匹配 ${rule.include} 的资产`);
@@ -156,6 +161,12 @@ function reportSize() {
   }
 }
 
+/** dev/build 同步 OCR，不触发目标检测模型下载。 */
+export function copyOcrAssets() {
+  mkdirSync(OUT_DIR, { recursive: true });
+  return [...copyFromModules(true), ...copyLanguageData()];
+}
+
 async function main() {
   mkdirSync(OUT_DIR, { recursive: true });
   console.log("同步本地 CV 资产 →", OUT_DIR);
@@ -165,7 +176,7 @@ async function main() {
   reportSize();
 }
 
-main().catch((error) => {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => {
   console.error(`\n资产同步失败：${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 });

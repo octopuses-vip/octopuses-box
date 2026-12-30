@@ -17,7 +17,7 @@
   "bugs": {
     "url": "https://github.com/octopuses-vip/octopuses-box/issues"
   },
-  "version": "0.48.1",
+  "version": "0.48.2",
   "type": "module",
   "scripts": {
     "test": "tsx --tsconfig tsconfig.json --test tests/*.test.tsx",
@@ -43,6 +43,7 @@
     "@tauri-apps/plugin-os": "^2",
     "@tesseract.js-data/chi_sim": "1.0.0",
     "@tesseract.js-data/eng": "1.0.0",
+    "@xmldom/xmldom": "^0.9.12",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "fflate": "^0.8.3",
@@ -54,7 +55,7 @@
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "tesseract.js": "7.0.0",
-    "tesseract.js-core": "6.1.2",
+    "tesseract.js-core": "7.0.0",
     "three": "^0.186.1",
     "zustand": "^5.0.15"
   },
@@ -65,7 +66,6 @@
     "@types/react-dom": "^19.1.6",
     "@types/three": "^0.186.0",
     "@vitejs/plugin-react": "^6.0.2",
-    "@xmldom/xmldom": "^0.9.12",
     "esbuild": "0.28.2",
     "tsx": "^4.23.15",
     "typescript": "~6.0.3",

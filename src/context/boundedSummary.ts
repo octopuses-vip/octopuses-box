@@ -25,7 +25,7 @@ function serialize(group: ChatMessage[]): string {
   return group.map((m) => {
     const calls = m.tool_calls?.map((c) => `调用 ${c.function.name}(${c.function.arguments})`).join("；") ?? "";
     const content = typeof m.content === "string" ? m.content : Array.isArray(m.content)
-      ? m.content.map((p) => (p.type === "text" ? p.text : "[图片]")).join(" ") : "";
+      ? m.content.map((p) => p.type === "text" ? p.text : p.type === "document" ? `[文档：${p.document.name}]` : "[图片]").join(" ") : "";
     return [m.role, content, calls].filter(Boolean).join("：");
   }).join("\n");
 }

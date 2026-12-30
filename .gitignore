@@ -13,6 +13,7 @@ dist-ssr
 
 # 本地 CV 资产：构建期由 `pnpm cv:assets` 生成（WASM / 语言包 / ONNX 模型，约 30-40MB）
 /public/cv
+/public/pdf-assets/
 
 # CLI 子目录（独立 Cargo workspace）的构建产物
 /ots-cli/target

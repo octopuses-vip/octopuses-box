@@ -75,7 +75,7 @@ export function recoveryCeiling(accepted: number, rejected?: number, previous?: 
 }
 
 /** 只在同一次执行、同一个模型连接内保留校准样本。 */
-export function createEstimator() {
+export function createEstimator(resolveDocument?: (message: ChatMessage) => ChatMessage) {
   let factor = 1, expires = 0;
   return {
     calibrate(raw: number, actual: number) {
@@ -90,8 +90,9 @@ export function createEstimator() {
       const summarySize = estimateTextTokens(summary), knowledgeSize = estimateTextTokens(knowledge);
       function measure(messages: ChatMessage[]) {
         const groups: Record<string, number> = { 工具定义: schema };
-        for (const m of messages) {
-          const label = m.role === 'system' ? '系统规则' : m.role === 'tool' ? '工具结果' : Array.isArray(m.content) ? '多模态与附件' : '对话与调用参数';
+        for (const original of messages) {
+          const m = resolveDocument?.(original) ?? original;
+          const label = m.role === 'system' ? '系统规则' : m.role === 'tool' ? '工具结果' : Array.isArray(original.content) ? '多模态与附件' : '对话与调用参数';
           const ids = (m.tool_calls ?? []).reduce((n, c) => n + estimateTextTokens(c.id), estimateTextTokens(m.tool_call_id ?? ''));
           groups[label] = (groups[label] ?? 0) + estimateChatMessageTokens(m) + ids;
         }

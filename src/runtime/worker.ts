@@ -12,6 +12,9 @@ import { journalUpdate } from '../tasks/journal';
 import { taskKey, taskState, useTaskStore, type TaskState } from '../tasks/store';
 import { useMemoryStore } from '../memories/store';
 import { dispatch, send } from './bridge';
+import { createPdfInbox } from '../model/pdfTransfer';
+import { useContextLimits } from '../context/requestBudget';
+let pdfInbox: ReturnType<typeof createPdfInbox>;
 
 interface Input {
   store: ReturnType<typeof useAppStore.getState>;
@@ -19,10 +22,11 @@ interface Input {
   startedAt: number;
   task: TaskState;
   memory?: Partial<ReturnType<typeof useMemoryStore.getState>>;
+  contextLimits?: ReturnType<typeof useContextLimits.getState>['limits'];
 }
 
 /** 每个进程只承载一个根请求，子代理由原执行器在同一个运行树中调度。 */
-async function execute({ store, active, startedAt, task, memory }: Input) {
+async function execute({ store, active, startedAt, task, memory, contextLimits }: Input) {
   const { threadId, prompt, attachments, regenerateFrom } = active;
   const key = taskKey(store.cachePath, threadId);
   const existing = new Set(store.threads.map(t => t.id));
@@ -30,6 +34,7 @@ async function execute({ store, active, startedAt, task, memory }: Input) {
   Object.assign(runSlot(threadId), { active, startedAt, abort });
   useAppStore.setState(store);
   if (memory) useMemoryStore.setState(memory);
+  if (contextLimits) useContextLimits.setState({ limits: contextLimits });
   useTaskStore.getState().patch(key, task);
 
   const snapshot = () => {
@@ -38,7 +43,8 @@ async function execute({ store, active, startedAt, task, memory }: Input) {
     if (!thread) throw new Error('会话不存在');
     const children = threads.filter(t => t.parentThreadId && !existing.has(t.id))
       .map(t => ({ thread: t, messages: messages[t.id] ?? [] }));
-    return { thread, messages: messages[threadId] ?? [], children, task: taskState(key), pending: [...pendingApprovals.keys()] };
+    return { thread, messages: messages[threadId] ?? [], children, task: taskState(key),
+      pending: [...pendingApprovals.keys()], pdfJobs: pdfInbox.jobs() };
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const schedule = () => {
@@ -47,10 +53,11 @@ async function execute({ store, active, startedAt, task, memory }: Input) {
       send({ state: JSON.stringify(snapshot()) });
     }, 100);
   };
+  pdfInbox = createPdfInbox(schedule);
   const unsubscribe = useAppStore.subscribe(schedule);
   const unsubscribeTask = useTaskStore.subscribe(schedule);
   const run = createAgentExecutor((id, text, status, reason) =>
-    persistRunSnapshot(id, text, status, runSlot(id).startedAt, reason));
+    persistRunSnapshot(id, text, status, runSlot(id).startedAt, reason), pdfInbox.convert);
   let result: Awaited<ReturnType<typeof run>> | undefined;
   try {
     result = await run(threadId, prompt, attachments, regenerateFrom, abort.signal);
@@ -79,8 +86,9 @@ async function execute({ store, active, startedAt, task, memory }: Input) {
 
 /** 权限更新按运行线程定位，不依赖 WebView 当前选中的会话。 */
 function signal(threadId: string, value: string) {
-  const { abort, itemId, approved, permissionMode } = JSON.parse(value);
+  const { abort, itemId, approved, permissionMode, pdf } = JSON.parse(value);
   if (abort === true) stopThreadRun(threadId);
+  else if (pdf && typeof pdf.job === 'string') pdfInbox.receive(pdf);
   else if (typeof itemId === 'string' && typeof approved === 'boolean') resolveCommandApproval(itemId, approved);
   else if (typeof permissionMode === 'string' && isPermissionMode(permissionMode)) {
     useAppStore.setState(state => ({ threads: state.threads.map(t => t.id === threadId ? { ...t, permissionMode } : t) }));

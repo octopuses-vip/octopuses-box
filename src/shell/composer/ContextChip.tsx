@@ -73,7 +73,7 @@ export function ContextChip({ onAddAttachments }: { onAddAttachments: () => void
                 onAddAttachments();
               }}>
                 <span className="context-menu__action"><Icon name="paperclip" size={14} />添加附件</span>
-                <span className="menu__item-desc">图片、PDF 或文本，随本条消息发送</span>
+                <span className="menu__item-desc">PDF、Word、Excel、PPT、文本、图片或音视频</span>
               </button>
               <button type="button" className="menu__item" onClick={() => setPanel("context")}>
                 <span className="context-menu__action"><Icon name="folder" size={14} />附加上下文</span>

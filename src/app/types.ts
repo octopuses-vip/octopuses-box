@@ -176,6 +176,8 @@ export type StreamItem =
   | {
       id: string;
       type: "approval";
+      /** 文档改发文字或页面图需用户明确确认，不属于命令权限。 */
+      purpose?: "documentText" | "documentPages";
       command: string;
       reason: string;
       /** 命令的稳定模式：同类命令共享同一取值，用于撤销后的自动审批名单 */
@@ -239,7 +241,7 @@ export interface UsageSummary extends TokenUsage {
   lastAt: number | null;
 }
 
-/** 用户消息携带的附件：图片走多模态、文本内联，音视频保留本地原文件引用。 */
+/** 用户消息携带的附件：图片走多模态，文档与音视频保留原件引用。 */
 export interface MessageAttachment {
   id: string;
   /** 文件名，剪贴板图片会给一个默认名 */
@@ -248,12 +250,12 @@ export interface MessageAttachment {
   mime: string;
   /** 字节数 */
   size: number;
-  kind: "image" | "file" | "audio";
+  kind: "image" | "document" | "file" | "audio";
   /** 音视频原文件的持久副本；仅供本地工具使用，不发送给聊天模型。 */
   audioPath?: string;
   /** 图片的 data URL，非图片为 null */
   dataUrl: string | null;
-  /** 文本文件的内容，图片与二进制文件为 null */
+  /** 仅保留旧会话中已存储的附件文字；新文档附件为 null。 */
   text: string | null;
 }
 

@@ -1,6 +1,7 @@
 import { Icon } from "../../components/Icon";
 
 interface ApprovalCardProps {
+  purpose?: "documentText" | "documentPages";
   command: string;
   reason: string;
   status: "pending" | "approved" | "denied" | "expired";
@@ -24,6 +25,7 @@ const STATUS_TEXT: Record<ApprovalCardProps["status"], string> = {
 
 /** 独立于模型追问的系统命令审批卡片。 */
 export function ApprovalCard({
+  purpose,
   command,
   reason,
   status,
@@ -33,21 +35,22 @@ export function ApprovalCard({
   onDecision,
   onRevoke,
 }: ApprovalCardProps) {
-  const autoApproved = auto && !revoked && status === "approved";
-  const title = autoApproved ? "已自动允许执行" : "命令执行审批";
+  const document = purpose === "documentText" || purpose === "documentPages";
+  const autoApproved = !document && auto && !revoked && status === "approved";
+  const title = document ? "文档智能兼容" : autoApproved ? "已自动允许执行" : "命令执行审批";
   const statusText = autoApproved ? "已自动允许" : STATUS_TEXT[status];
 
   return (
     <div className="approval-card">
       <div className="approval-card__head">
         <span className="approval-card__icon">
-          <Icon name={source ? "cube" : "terminal"} size={14} />
+          <Icon name={document ? "paperclip" : source ? "cube" : "terminal"} size={14} />
         </span>
         <span className="approval-card__title">{title}</span>
         <span className="spacer" />
         <span className="approval-card__meta">{statusText}</span>
       </div>
-      <pre className="approval-card__command">$ {command}</pre>
+      <pre className="approval-card__command">{document ? "" : "$ "}{command}</pre>
       {source ? (
         <div className="approval-card__reason">来自子代理「{source}」：点选后该子代理继续执行。</div>
       ) : null}
@@ -55,10 +58,10 @@ export function ApprovalCard({
       {status === "pending" ? (
         <div className="approval-card__actions">
           <button type="button" className="btn btn--ghost btn--sm" onClick={() => onDecision(false)}>
-            拒绝
+            {document ? "取消重发" : "拒绝"}
           </button>
           <button type="button" className="btn btn--primary btn--sm" onClick={() => onDecision(true)}>
-            允许并执行
+            {purpose === "documentPages" ? "智能转换并发送" : document ? "提取文字并发送" : "允许并执行"}
           </button>
         </div>
       ) : null}
@@ -73,7 +76,7 @@ export function ApprovalCard({
         <div className="approval-card__reason">已撤销自动批准，同类命令后续一律转人工确认。</div>
       ) : null}
       {status === "expired" ? (
-        <div className="approval-card__reason">应用已刷新，原运行无法续接，请重新发起任务。</div>
+        <div className="approval-card__reason">{document ? "本次确认已失效，未转换或重发。" : "应用已刷新，原运行无法续接，请重新发起任务。"}</div>
       ) : null}
     </div>
   );

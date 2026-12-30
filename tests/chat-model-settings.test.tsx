@@ -22,6 +22,7 @@ for (const modelSource of ["remote", "local"] as const) {
         useAppStore.setState({
           settingsCategory: "models",
           modelSource,
+          documentMode: configured ? "smart" : "original",
           model: configured ? "chat-test" : "",
           modelOptions: configured
             ? [{ id: "chat-test", label: "测试对话模型", description, supportsImages: false }]
@@ -37,6 +38,9 @@ for (const modelSource of ["remote", "local"] as const) {
         );
         const start = html.indexOf('<div class="page__section-label">默认对话模型</div>');
         assert(start >= 0);
+        assert.match(html, /aria-label="文档发送模式"/);
+        assert.match(html, configured ? /经你确认才在本地提取文字/ : /只向当前模型服务发送文档原件/);
+        assert.match(html, /智能兼容模式/);
         const section = html.slice(start, html.indexOf("允许图片输入", start));
         assert.match(section, /OpenAI 标准接口（Chat Completions）/);
         assert.match(section, /POST \/chat\/completions/);

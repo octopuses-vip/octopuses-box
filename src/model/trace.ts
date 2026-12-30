@@ -37,6 +37,7 @@ const credentialKey = /^(authorization|proxyAuthorization|apiKey|key|accessToken
 export function redactModelTrace(value: unknown): unknown {
   if (typeof value === "string") {
     return value
+      .replace(/("(?:file_data|fileData)"\s*:\s*")((?:\\.|[^"\\])*)"/gi, '$1[原文件数据已省略]"')
       .replace(/("(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|client[_-]?secret|private[_-]?key|cookie)"\s*:\s*")((?:\\.|[^"\\])*)"/gi, '$1[REDACTED]"')
       .replace(/\bBearer\s+[a-z\d._~+\/-]+=*/gi, "Bearer [REDACTED]")
       .replace(/data:([^;,]+);base64,([A-Za-z0-9+/=]+)/g, (_all, mime: string, data: string) => {
@@ -50,7 +51,8 @@ export function redactModelTrace(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   const result: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
-    result[key] = credentialKey.test(key.replace(/[-_]/g, "")) ? "[REDACTED]" : redactModelTrace(item);
+    result[key] = /^(?:file_data|fileData)$/.test(key) ? "[原文件数据已省略]"
+      : credentialKey.test(key.replace(/[-_]/g, "")) ? "[REDACTED]" : redactModelTrace(item);
   }
   return result;
 }

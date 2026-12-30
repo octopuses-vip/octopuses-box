@@ -13,6 +13,7 @@ mod browser_preview;
 mod companion;
 mod desktop_api;
 mod desktop_api_history;
+mod document_attachment;
 mod fileops;
 mod frontmatter;
 mod git;
@@ -203,6 +204,8 @@ pub fn run() {
             session_db::session_db_get,
             session_db::session_db_save,
             session_db::session_db_delete,
+            document_attachment::document_attachment_save,
+            document_attachment::document_attachment_read,
             session_db::usage_record,
             session_db::usage_summary,
             client_api::client_default_endpoint,

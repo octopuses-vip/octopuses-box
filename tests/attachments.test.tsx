@@ -7,16 +7,13 @@ import { AttachmentDraft, type AttachmentBatch } from "../src/model/attachmentDr
 import { attachmentMime, createAttachment, isTextFile, toUserContent } from "../src/model/attachments";
 import { UserMessage } from "../src/conversation/blocks/UserMessage";
 import type { MessageAttachment } from "../src/app/types";
-import { pdfFile } from "./fixtures/pdf";
+import { materializeDocuments } from "../src/model/documentRequests";
 
 // Node 没有 FileReader；仅补齐异步文件读取接口，生产端仍使用 WebView 原生实现。
 globalThis.FileReader = class {
   result: string | null = null;
   onload?: () => void;
   onerror?: () => void;
-  readAsText(file: Blob) {
-    file.text().then((text) => { this.result = text; this.onload?.(); }, () => this.onerror?.());
-  }
   readAsDataURL(file: Blob) {
     file.arrayBuffer().then((bytes) => {
       this.result = `data:${file.type};base64,${Buffer.from(bytes).toString("base64")}`;
@@ -47,7 +44,8 @@ test("发送等待原生拖放还原与附件读取，最终快照包含文件",
   nativeRead.resolve({ files: [new File(["hello"], "notes.txt")], failed: [] });
   await sending;
   assert.equal(draft.getSnapshot().attachments[0].name, "notes.txt");
-  assert.equal(draft.getSnapshot().attachments[0].text, "hello");
+  assert.equal(draft.getSnapshot().attachments[0].kind, "document");
+  assert.equal(draft.getSnapshot().attachments[0].text, null);
   assert.equal(draft.getSnapshot().pending, 0);
 });
 
@@ -83,11 +81,13 @@ test("单个文件读取失败仍保留其余文件，移除附件不会误发",
 });
 
 test("浏览器未提供 MIME 的图片与常用文本文件能正确识别", async () => {
-  const image = new File(["image"], "photo.PNG");
-  assert.equal(attachmentMime(image), "image/png");
-  const result = await createAttachment(image);
-  assert.equal(result.ok, true);
-  if (result.ok) assert.match(result.attachment.dataUrl!, /^data:image\/png;base64,/);
+  for (const type of ["", "application/octet-stream"]) {
+    const image = new File(["image"], "photo.PNG", { type });
+    assert.equal(attachmentMime(image), "image/png");
+    const result = await createAttachment(image);
+    assert.equal(result.ok, true);
+    if (result.ok) assert.match(result.attachment.dataUrl!, /^data:image\/png;base64,/);
+  }
   for (const name of ["main.cpp", "main.cs", ".gitignore", ".env.local", "Dockerfile", "Makefile"]) {
     assert.equal(isTextFile(new File(["text"], name)), true, name);
   }
@@ -104,37 +104,27 @@ test("发送内容带有附件文字，消息气泡显示文件名与大小", ()
   assert.match(html, /5 B/);
 });
 
-test("PDF 通过真实解析器提取文字，并作为文本片段进入请求", async () => {
-  const result = await createAttachment(pdfFile("ATTACHMENT_SENTINEL"));
-  assert.equal(result.ok, true, !result.ok ? result.reason : "");
-  if (!result.ok) return;
-  assert.equal(result.attachment.mime, "application/pdf");
-  assert.match(result.attachment.text!, /ATTACHMENT_SENTINEL/);
-  assert.match(JSON.stringify(toUserContent("", [result.attachment])), /ATTACHMENT_SENTINEL/);
-});
-
-test("空白 PDF 与损坏 PDF 明确拒绝，不生成只有文件名的假附件", async () => {
-  const blank = await createAttachment(pdfFile(""));
-  assert.equal(blank.ok, false);
-  if (!blank.ok) assert.match(blank.reason, /OCR/);
-  const broken = await createAttachment(new File(["broken"], "broken.pdf"));
-  assert.equal(broken.ok, false);
-});
-
-test("消息入库和重新加载后仍保留附件原文与元数据", async () => {
+test("消息入库仅保存新附件的引用，恢复后可发送原件并兼容旧附件文字", async () => {
   const { useAppStore } = await import("../src/app/state");
   const { toStoredConversation, fromStoredConversation } = await import("../src/cache/sessionDb");
   useAppStore.setState({ sessionsRestored: true, sessionsRestoreError: null });
   const store = useAppStore.getState();
   store.newChat();
   const id = useAppStore.getState().activeThreadId;
-  const files = [attachment("history.txt")];
+  const source = new File([new Uint8Array([1, 2, 255, 0])], "历史.pdf");
+  const result = await createAttachment(source);
+  assert.ok(result.ok);
+  const files = [attachment("history.txt"), result.attachment];
   store.startAssistantReply(id, "检查附件", files);
   const state = useAppStore.getState();
   const thread = state.threads.find((item) => item.id === id)!;
-  const restored = fromStoredConversation(toStoredConversation(thread, state.messages[id]));
+  const stored = toStoredConversation(thread, state.messages[id]);
+  assert.doesNotMatch(stored.messages[0].attachments!, /AQL\/AA==|base64/);
+  const restored = fromStoredConversation(stored);
   assert.deepEqual(restored.messages[0].attachments, files);
-  assert.match(JSON.stringify(toUserContent("", restored.messages[0].attachments!)), /hello/);
+  const messages = await materializeDocuments([{ role: "user", content: toUserContent("", restored.messages[0].attachments!) }]);
+  assert.match(JSON.stringify(messages), /hello/);
+  assert.match(JSON.stringify(messages), /data:application\/pdf;base64,AQL\/AA==/);
 });
 
 test("原生拖放读取期间切换接收方，不会把旧附件交给新会话", async () => {

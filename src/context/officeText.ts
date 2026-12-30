@@ -1,26 +1,4 @@
-import { unzipSync } from "fflate";
-
-const MAX_XML_BYTES = 16 * 1024 * 1024;
-const MAX_TOTAL_XML_BYTES = 32 * 1024 * 1024;
-const MAX_PARTS = 500;
-const MAX_TEXT_CHARS = 200_000;
-
-/** 函数级说明（开发者 Jan）：执行 elements 的单一职责，并返回可供调用方继续处理的结果。 */
-function elements(root: Document | Element, localName: string): Element[] {
-  return Array.from(root.getElementsByTagNameNS("*", localName));
-}
-
-/** 函数级说明（开发者 Jan）：执行 xml 的单一职责，并返回可供调用方继续处理的结果。 */
-function xml(bytes: Uint8Array | undefined): Document {
-  if (!bytes) throw new Error("文档缺少必要内容，文件可能损坏或格式与扩展名不符");
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error("文档包含不支持的 XML 实体声明");
-  const document = new DOMParser().parseFromString(text, "application/xml");
-  if (elements(document, "parsererror").length > 0) throw new Error("文档 XML 损坏，无法读取");
-  return document;
-}
-
-/** 函数级说明（开发者 Jan）：执行 partPath 的单一职责，并返回可供调用方继续处理的结果。 */
+import { checkDocumentTextLength, elements, unpackDocument, xml } from "./documentXml";
 function partPath(base: string, target: string): string {
   if (/^[a-z]+:/i.test(target) || target.includes("\\")) throw new Error("文档内容引用不合法");
   const parts = target.startsWith("/") ? [] : base.split("/").slice(0, -1);
@@ -60,27 +38,17 @@ function paragraphText(document: Document, word: boolean): string {
 
 /** 只解压文字所需的 XML，限制单项、总大小和数量，不读取图片或执行宏、外部链接。 */
 export function readOfficeText(format: string, bytes: Uint8Array): string {
-  let total = 0;
-  let count = 0;
-  const files = unzipSync(bytes, { filter: (file) => {
-    const selected = format === "docx" ? /^word\/(?:document|header\d+|footer\d+|footnotes|endnotes)\.xml$/.test(file.name)
-      : format === "xlsx" ? /^xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/.test(file.name)
-      : /^ppt\/(?:presentation\.xml|_rels\/presentation\.xml\.rels|slides\/slide\d+\.xml)$/.test(file.name);
-    if (!selected) return false;
-    total += file.originalSize;
-    count += 1;
-    if (file.originalSize > MAX_XML_BYTES || total > MAX_TOTAL_XML_BYTES || count > MAX_PARTS) {
-      throw new Error("文档解压后过大或内容过多，请拆分后添加");
-    }
-    return true;
-  } });
+  const files = unpackDocument(bytes, (name) =>
+    format === "docx" ? /^word\/(?:document|header\d+|footer\d+|footnotes|endnotes)\.xml$/.test(name)
+      : format === "xlsx" ? /^xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/.test(name)
+      : /^ppt\/(?:presentation\.xml|_rels\/presentation\.xml\.rels|slides\/slide\d+\.xml)$/.test(name));
   const parts: string[] = [];
   let textLength = 0;
   let readable = false;
 /** 函数级说明（开发者 Jan）：执行 append 的单一职责，并返回可供调用方继续处理的结果。 */
   const append = (text: string) => {
-    textLength += text.length;
-    if (textLength > MAX_TEXT_CHARS) throw new Error("文档文字过长，请拆分后添加");
+    textLength += text.length + (parts.length ? 2 : 0);
+    checkDocumentTextLength(textLength);
     parts.push(text);
   };
   if (format === "docx") {

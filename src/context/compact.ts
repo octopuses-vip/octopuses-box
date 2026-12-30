@@ -43,7 +43,7 @@ export function estimateTextTokens(text: string): number {
   return cjk + Math.ceil(other / 4);
 }
 
-/** 估算单条对话消息的 token（含正文、图片与工具调用参数） */
+/** 估算正文、媒体和工具参数。文档实际 token 由上游解析决定，不按传输字节计。 */
 export function estimateChatMessageTokens(message: ChatMessage): number {
   let total = MESSAGE_OVERHEAD_TOKENS;
   if (typeof message.content === "string") {
@@ -280,7 +280,7 @@ function serializeForSummary(messages: ChatMessage[]): string {
       text = message.content;
     } else if (Array.isArray(message.content)) {
       text = message.content
-        .map((part) => (part.type === "text" ? part.text : "[图片]"))
+        .map((part) => part.type === "text" ? part.text : part.type === "document" ? `[文档：${part.document.name}]` : "[图片]")
         .join("\n");
     }
     const calls = (message.tool_calls ?? [])

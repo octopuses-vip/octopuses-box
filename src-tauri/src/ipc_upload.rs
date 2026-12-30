@@ -44,6 +44,7 @@ pub fn ipc_upload_begin(command: String, bytes: usize) -> Result<String, String>
             | "artifact_write"
             | "artifact_write_bytes"
             | "audio_checkpoint_save"
+            | "document_attachment_save"
             | "cache_write"
             | "cache_append"
     ) || !(1..=MAX_BYTES).contains(&bytes)

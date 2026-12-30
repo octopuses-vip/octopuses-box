@@ -29,6 +29,8 @@ import {
   type OcrLanguageId,
 } from "./registry";
 import type { CvImageInput, DetectResult, Detection, OcrResult, OcrWord } from "./types";
+import { decodeBase64 } from "../app/desktop/encoding";
+import type { OcrSession } from "../model/pdfPages";
 
 /** 资产缺失时抛出的错误：提示里带上修复命令，用户照着跑一次即可 */
 export class CvAssetMissingError extends Error {
@@ -114,6 +116,60 @@ function flattenWords(page: {
     }
   }
   return words;
+}
+
+/** 一个文档复用一个中英文 OCR worker。terminate 不会结算进行中的 recognize，必须同时结束等待。 */
+export async function openPageOcr(signal: AbortSignal): Promise<OcrSession> {
+  signal.throwIfAborted();
+  if (typeof document === "undefined") throw new Error("扫描版 PDF 离线 OCR 需要在应用窗口中运行");
+  // 英语优先可避免部分 WASM 构建在 chi_sim+eng 初始化时丢失第二个语言包。
+  const langs: OcrLanguageId[] = ["eng", "chi_sim"];
+  let worker: import("tesseract.js").Worker | undefined;
+  let closed = false;
+  let fail!: (reason: unknown) => void;
+  const failure = new Promise<never>((_, reject) => { fail = reject; });
+  // 识别间隙也可能触发中止，不留无人接收的拒绝。
+  void failure.catch(() => {});
+  const abort = () => { fail(signal.reason); void close(); };
+  async function close() {
+    if (closed) return;
+    closed = true;
+    signal.removeEventListener("abort", abort);
+    await worker?.terminate().catch(() => {});
+  }
+  async function wait<T>(job: Promise<T>) {
+    const timer = setTimeout(() => fail(new Error("本地 OCR 超时，请检查离线资源或拆分文档")), 120_000);
+    try { return await Promise.race([job, failure]); }
+    finally { clearTimeout(timer); }
+  }
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    await wait(assertAssets([TESSERACT_ASSETS.worker, TESSERACT_ASSETS.core, ...langs.map(lang => `${lang}.traineddata.gz`)]));
+    const { createWorker, OEM } = await wait(import("tesseract.js"));
+    signal.throwIfAborted();
+    const ready = createWorker(langs.join(OCR_LANGUAGE_JOINER), OEM.LSTM_ONLY, {
+      workerPath: cvAssetUrl(TESSERACT_ASSETS.worker), corePath: cvAssetUrl(TESSERACT_ASSETS.core),
+      langPath: CV_ASSET_BASE_URL, gzip: true, errorHandler: () => fail(new Error("离线 OCR 引擎无法加载或识别页面")),
+    });
+    await wait(ready.then(async instance => {
+      if (closed) await instance.terminate();
+      else worker = instance;
+    }));
+    signal.throwIfAborted();
+    return {
+      async read(jpeg) {
+        signal.throwIfAborted();
+        if (!worker || closed) throw new Error("OCR 已结束");
+        const image = new Blob([decodeBase64(jpeg.slice(jpeg.indexOf(",") + 1))], { type: "image/jpeg" });
+        const { data } = await wait(worker.recognize(image, {}, { text: true }));
+        return data.text.trim();
+      },
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 /**

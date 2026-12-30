@@ -15,6 +15,7 @@ import { selectAgentById } from "../app/storeSelectors";
 import { useAppStore } from "../app/state";
 import type { PermissionMode, StreamItem } from "../app/types";
 import { DEFAULT_PERMISSION_MODE, restrictPermissionMode } from "./permission";
+import { documentFormat } from "../model/documentFormats";
 
 /** 静态策略结论；与后端 `CommandDecision` 对齐 */
 export type ApprovalDecision = "allow" | "ask" | "deny";
@@ -91,13 +92,14 @@ function patchApprovalCard(
 
 /** 弹人工审批卡片并等待用户点选（开发者 Jan）；用户点选前一直挂起 */
 async function waitForHuman(
-  input: ApprovalInput,
+  input: ApprovalInput & { purpose?: "documentText" | "documentPages" },
   host: ApprovalHost,
 ): Promise<ApprovalOutcome> {
   const itemId = nextId("item");
   pushApprovalCard(host, {
     id: itemId,
     type: "approval",
+    ...(input.purpose ? { purpose: input.purpose } : {}),
     command: input.command,
     reason: input.reason,
     pattern: input.pattern,
@@ -105,14 +107,32 @@ async function waitForHuman(
     auto: false,
   });
   // 无人值守等超时的卡片要落成「已失效」而不是「已拒绝」：没有人给过结论，写「拒绝」会误导用户
-  const outcome = await host.wait(itemId);
-  const approved = outcome === true;
-  patchApprovalCard(host, itemId, (item) =>
-    item.type === "approval"
-      ? { ...item, status: outcome === "expired" ? "expired" : approved ? "approved" : "denied" }
-      : item,
-  );
-  return { approved, auto: false, ...(outcome === "expired" ? { expired: true } : {}) };
+  let outcome: boolean | "expired" = "expired";
+  try {
+    outcome = await host.wait(itemId);
+    return { approved: outcome === true, auto: false, ...(outcome === "expired" ? { expired: true } : {}) };
+  } finally {
+    patchApprovalCard(host, itemId, (item) =>
+      item.type === "approval"
+        ? { ...item, status: outcome === "expired" ? "expired" : outcome ? "approved" : "denied" }
+        : item,
+    );
+  }
+}
+
+/** 发送方式的授权独立于命令权限，不能由「全部自动」代用户同意。 */
+export async function confirmDocumentText(host: ApprovalHost, model: string, files: readonly { name: string; mime?: string }[], vision = false) {
+  const pdf = files.some(file => documentFormat(file.name, file.mime) === "pdf");
+  const method = !pdf ? "在本地提取文字，文档内图片和排版不会发送。" : vision
+    ? "在本地提取文字，将扫描页和图文混合页以整页图片发送。若服务明确拒绝图片，可改用本地中英文 OCR 发送识别文字。"
+    : "当前模型不支持图片。将提取文字，并对扫描页和图文混合页进行本地中英文 OCR，仅发送文字。";
+  const cost = pdf ? "多页可能分批读取再汇总，会增加请求和 Token 消耗；识别、汇总可能遗漏细节。" : "";
+  const result = await waitForHuman({
+    purpose: pdf ? "documentPages" : "documentText", pattern: "document:convert",
+    command: files.map(({ name }) => JSON.stringify(name)).join("\n"),
+    reason: `「${model}」服务已拒绝原件。是否转换以上 ${files.length} 份文档（含历史附件），重新发送给同一模型？${method}${cost}仅本次运行及后续工具轮次复用。`,
+  }, host);
+  return result.approved;
 }
 
 /**
