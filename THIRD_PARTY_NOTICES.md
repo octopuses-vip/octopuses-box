@@ -25,12 +25,13 @@ macOS 和 Linux x86_64 原生构建包含 conda-forge 分发的 micromamba 2.10.
 | @xterm/xterm | 6.x | MIT | https://github.com/xtermjs/xterm.js |
 | @xterm/addon-fit | 0.11.x | MIT | https://github.com/xtermjs/xterm.js |
 | tesseract.js | 7.0.0 | Apache-2.0 | https://github.com/naptha/tesseract.js |
-| tesseract.js-core | 6.1.2 | Apache-2.0 | https://github.com/naptha/tesseract.js-core |
+| tesseract.js-core | 7.0.0 | Apache-2.0 | https://github.com/naptha/tesseract.js-core |
 | @tesseract.js-data/chi_sim、eng | 1.0.0 | Apache-2.0 | https://github.com/naptha/tessdata |
 | onnxruntime-web | 1.30.0 | MIT | https://github.com/microsoft/onnxruntime |
 | @huggingface/tokenizers | 0.2.0 | Apache-2.0 | https://github.com/huggingface/tokenizers |
 | occt-import-js | 0.23.x | LGPL-2.1 | https://github.com/kovacsv/occt-import-js |
 | fflate | 0.8.3 | MIT | https://github.com/101arrowz/fflate |
+| @xmldom/xmldom | 0.9.12 | MIT | https://github.com/xmldom/xmldom |
 | @tauri-apps/api | 2.x | MIT / Apache-2.0 | https://github.com/tauri-apps/tauri |
 | @tauri-apps/plugin-dialog | 2.x | MIT / Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
 | @tauri-apps/plugin-opener | 2.x | MIT / Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
@@ -124,3 +125,14 @@ cargo metadata --manifest-path ots-cli/Cargo.toml --format-version 1
 ## Bundled companion runtime
 
 Desktop bundles include the build machine's platform-matched Node.js runtime (Node.js project and contributors, MIT, with additional third-party components). The complete license from that exact Node distribution is included as `runtime/NODE-LICENSE.txt` in the application resources. `scripts/prepare-runtime.mjs` requires this license when preparing a release.
+
+### @xmldom/xmldom (MIT)
+
+Copyright 2019 - present Christopher J. Brody and other contributors, as listed in: https://github.com/xmldom/xmldom/graphs/contributors
+Copyright 2012 - 2017 @jindw <jindw@xidea.org> and other contributors, as listed in: https://github.com/jindw/xmldom/graphs/contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

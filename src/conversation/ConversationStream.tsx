@@ -115,6 +115,7 @@ function renderItem(
       return (
         <ApprovalCard
           key={item.id}
+          purpose={item.purpose}
           command={item.command}
           reason={item.reason}
           status={item.status}

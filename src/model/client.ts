@@ -9,11 +9,13 @@
 
 import { abortModelStream, fetchModelResource, listenModelStream, newModelRequestId, startModelStream } from "../app/desktop/models";
 import { isDesktopRuntime } from "../app/desktop/runtime";
+import { DocumentRequestError, documentRejection, hasDocumentInput, materializeDocuments, type DocumentPart, type DocumentRejection } from "./documentRequests";
 
 /** 多模态消息的内容片段 */
 export type ChatContentPart =
   | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string } };
+  | { type: "image_url"; image_url: { url: string } }
+  | DocumentPart;
 
 /** 模型要求调用的一次外部工具 */
 export interface ToolCall {
@@ -41,7 +43,7 @@ export interface ChatTool {
 /** 一条对话消息，对齐接口入参的 role / content */
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
-  /** 纯文本消息直接给字符串，带图片时给内容片段数组，仅带工具调用时为 null */
+  /** 纯文本直接给字符串，带附件时给内容片段数组，仅带工具调用时为 null */
   content: string | ChatContentPart[] | null;
   /** 助手消息要求调用的工具（role 为 assistant 时可能出现） */
   tool_calls?: ToolCall[];
@@ -104,12 +106,28 @@ export class StreamResponseError extends Error {
 
   constructor(reason: StreamFailureReason, message: string,
     retryable = !["invalidResponse", "contentFilter", "contextLimit"].includes(reason),
-    readonly code?: string, readonly status?: number) {
+    readonly code?: string, readonly status?: number, readonly documentIssue?: DocumentRejection,
+    readonly documentUnsupported = false, readonly imageUnsupported = false) {
     super(message);
     this.name = "StreamResponseError";
     this.reason = reason;
     this.retryable = retryable;
   }
+}
+
+/** Only the request carrying approved PDF images may ask for OCR after a capability rejection. */
+export class PdfVisionRejected extends StreamResponseError {
+  constructor() { super("streamError", "当前模型服务明确拒绝了图片输入。", false); }
+}
+
+function rejectsImages(status: number | undefined, detail: string) {
+  if (status !== undefined && ![400, 415, 422].includes(status)) return false;
+  const text = detail.toLowerCase().replace(/[_-]/g, " ").replace(/['"`]/g, "");
+  if (/timeout|timed out|network|invalid api key|access denied|forbidden|unauthorized|余额|超时|认证|过大|超过|数量|分辨率/.test(text)) return false;
+  if (/quota|policy|filter|safety|limit|too (?:large|many)|size|exceed|corrupt|decod|base64|resolution|format|mime|permission|auth|超限|大小|损坏|格式|限流|权限|安全/.test(text)) return false;
+  return /\b(?:does not support|unsupported|not support|cannot accept) (?:content type:? )?(?:image(?:s| url)?|vision|multimodal)\b/.test(text)
+    || /\b(?:images?|image url|vision|image inputs?) (?:is |are )?not (?:supported|allowed)\b|invalid value: image url\b/.test(text)
+    || /不支持(?:输入|上传)?(?:图片|图像|视觉|多模态)|(?:图片|图像)输入不支持/.test(text);
 }
 
 function traceStreamError(trace: ModelTraceSink | undefined, error: unknown, reason?: string) {
@@ -156,6 +174,12 @@ export interface StreamChatOptions {
   /** 模型 id */
   model: string;
   messages: ChatMessage[];
+  /** 本地文档原件所在的会话缓存目录，不发送给模型。 */
+  documentScope?: string | null;
+  /** 仅应用本次运行已批准的文档替换，不把提取结果写入历史或请求转储。 */
+  documentText?: (message: ChatMessage) => ChatMessage;
+  /** 只有请求中没有其他来源的图片、且用户已同意 OCR 时置位。 */
+  pdfImages?: boolean;
   /** 思考强度；不传时不带该参数，由服务使用默认档位 */
   reasoningEffort?: ReasoningEffort;
   /** 本轮输出 token 上限；未设置时由模型服务决定。 */
@@ -223,8 +247,10 @@ export class HttpError extends Error {
   readonly code: string;
   readonly contextLimit: boolean;
   readonly retryable: boolean;
+  readonly documentIssue?: DocumentRejection;
+  readonly imageUnsupported: boolean;
   /** 解析错误通道后再截取展示文本，避免网关包装吞掉上游错误码。 */
-  constructor(status: number, text: string) {
+  constructor(status: number, text: string, readonly documentUnsupported = false) {
     const info = modelErrorInfo(text, status);
     super(`${status} ${(info.message || info.code || text).slice(0, 200)}`);
     this.name = "HttpError";
@@ -232,8 +258,28 @@ export class HttpError extends Error {
     this.body = text.slice(0, ERROR_TEXT_LIMIT);
     this.code = info.code;
     this.contextLimit = info.limit === "context";
+    this.imageUnsupported = !info.limit && [400, 415, 422].includes(status) && rejectsImages(info.status, info.detail);
     this.retryable = !info.limit && (status === 0 || status === 408 || status === 429 || status >= 500);
+    if (!this.retryable && !this.contextLimit && [400, 413, 415, 422].includes(status)) {
+      this.documentIssue = documentRejection(info.status, info.detail);
+    }
   }
+}
+
+function withDocumentHint(error: unknown, receivedOutput = false): unknown {
+  if (error instanceof DocumentRequestError) return new StreamResponseError("invalidResponse", error.message, false);
+  if ((error instanceof HttpError && !error.contextLimit) || (error instanceof StreamResponseError && error.reason === "streamError")) {
+    const issue = error.documentIssue;
+    if (issue && (!error.retryable || issue.unsupported)) {
+      const eligible = !receivedOutput && issue.unsupported === true;
+      const hint = issue.unsupported && receivedOutput
+        ? "服务在输出开始后报告不支持文件输入。为避免重复请求，未改发文字，请切换模型后重试。" : issue.hint;
+      // A provider can echo uploaded bytes in its error body; use the message above instead.
+      if (error instanceof HttpError) return new HttpError(error.status, hint, eligible);
+      return new StreamResponseError(error.reason, hint, false, error.code, error.status, undefined, eligible);
+    }
+  }
+  return error;
 }
 
 const ERROR_TEXT_LIMIT = 8192;
@@ -332,11 +378,13 @@ function streamEventError(payload: unknown, label = "模型流内错误"): Strea
   if (/content[_ -]?filter|content[_ -]?policy|safety|内容过滤/i.test(detail)) {
     return new StreamResponseError("contentFilter", text, false, code, status);
   }
-  if (limit) return new StreamResponseError(limit === "context" ? "contextLimit" : "streamError", text, false, code, status);
+  if (limit) return new StreamResponseError(limit === "context" ? "contextLimit" : "streamError", text, false, code, status, documentRejection(status, detail));
   const transient = status === 408 || status === 429;
   const permanent = /invalid[_ -]|bad[_ -]request|authentication|unauthori[sz]ed|forbidden|permission|access[_ -]denied|not[_ -]found|insufficient[_ -]quota|unsupported/i;
-  const retryable = transient || (!(status >= 400 && status < 500) && !permanent.test(detail));
-  return new StreamResponseError("streamError", text, retryable, code, status);
+  const issue = documentRejection(status, detail);
+  if (rejectsImages(status, detail)) return new StreamResponseError("streamError", text, false, code, status, issue, false, true);
+  const retryable = transient || (!(status >= 400 && status < 500) && !permanent.test(detail) && !issue?.unsupported);
+  return new StreamResponseError("streamError", text, retryable, code, status, issue);
 }
 
 function readText(value: unknown, field: string): string {
@@ -436,6 +484,7 @@ function createSseReader({ trace, onDelta, signal }: Partial<Pick<StreamChatOpti
   let protocolDone = false;
   let finishReason: "stop" | "tool_calls" | undefined;
   let hasContent = false;
+  let receivedDelta = false;
 
   function consumeFrame(frame: unknown) {
     if (errorEvent) throw streamEventError(frame);
@@ -466,6 +515,7 @@ function createSseReader({ trace, onDelta, signal }: Partial<Pick<StreamChatOpti
       if (delta.function_call != null) invalidResponse("模型流返回了缺少调用 id 的旧式 function_call。");
       if (ended && (reasoning || content || delta.tool_calls != null)) invalidResponse("模型在结束标记后继续输出。");
       mergeToolCalls(pending, delta.tool_calls);
+      if (reasoning || content) receivedDelta = true;
       if (content.trim()) hasContent = true;
       if (reasoning || content) onDelta?.({ reasoning, content });
     }
@@ -501,6 +551,7 @@ function createSseReader({ trace, onDelta, signal }: Partial<Pick<StreamChatOpti
   }
 
   return {
+    get receivedOutput() { return receivedDelta || pending.size > 0 || !!finishReason || protocolDone || !!usage; },
     push(text: string) {
       trace?.({ kind: "chunk", text });
       const lines = (buffer + text).split("\n");
@@ -675,8 +726,15 @@ export async function streamChatCompletion(
 ): Promise<StreamChatResult> {
   const hasTools = (options.tools?.length ?? 0) > 0;
   const url = chatEndpoint(options.url);
-  const { trace } = options;
-  const reader = createSseReader(options);
+  const messages = options.documentText ? options.messages.map(options.documentText) : options.messages;
+  const hasDocuments = hasDocumentInput(messages);
+  const converted = messages.some((m, i) => m !== options.messages[i]);
+  // 网关可能把请求内容原样回显到错误或切碎的 SSE 中。转换重发只留请求引用及状态，不记录回显。
+  const trace: ModelTraceSink | undefined = !converted || !options.trace ? options.trace : event => {
+    if (event.kind === "chunk" || event.kind === "response") return;
+    options.trace?.(event.kind === "error" ? { ...event, message: "文档转换请求失败，已省略服务返回内容" } : event);
+  };
+  const reader = createSseReader({ ...options, trace });
   let failureReason = "startup_error";
   // 请求体在这里构造一次：Rust 侧只做转发，不感知协议字段
   const payload = {
@@ -694,9 +752,11 @@ export async function streamChatCompletion(
 
   try {
     if (options.signal?.aborted) throw options.signal.reason;
+    const request = { ...payload, messages: hasDocuments ? await materializeDocuments(messages, options.documentScope, options.signal) : messages };
+    options.signal?.throwIfAborted();
     failureReason = "transport_error";
     if (isDesktopRuntime()) {
-      await streamViaModelProxy(url, options.key, payload, reader.push, options.signal, trace, options.reloadTicket);
+      await streamViaModelProxy(url, options.key, request, reader.push, options.signal, trace, options.reloadTicket);
     } else {
       const response = await fetch(url, {
         method: "POST",
@@ -704,7 +764,7 @@ export async function streamChatCompletion(
           "Content-Type": "application/json",
           Authorization: `Bearer ${options.key}`,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(request),
         signal: options.signal,
       });
 
@@ -722,7 +782,20 @@ export async function streamChatCompletion(
       }
     }
     return reader.close();
-  } catch (error) {
+  } catch (caught) {
+    const imageRejected = options.pdfImages && !hasDocuments && !reader.receivedOutput && !options.signal?.aborted &&
+      (caught instanceof HttpError || caught instanceof StreamResponseError) && caught.imageUnsupported;
+    let error = imageRejected ? new PdfVisionRejected() : hasDocuments ? withDocumentHint(caught, reader.receivedOutput) : caught;
+    if (converted && !imageRejected && !isContextOverflow(error)) {
+      // 不把服务回显的页面或 OCR 写进会话错误卡片。
+      const hint = "模型服务未接受转换后的文档请求。请检查图片支持、请求限制或模型配置。";
+      if (error instanceof HttpError) {
+        const safe = new HttpError(error.status, hint);
+        error = Object.assign(safe, { retryable: error.retryable });
+      } else if (error instanceof StreamResponseError && ["streamError", "contentFilter"].includes(error.reason)) {
+        error = new StreamResponseError(error.reason, error.reason === "contentFilter" ? "转换后的输入或输出被服务过滤。" : hint, error.retryable, undefined, error.status);
+      }
+    }
     const aborted = options.signal?.aborted || (error instanceof DOMException && error.name === "AbortError");
     const reason = error instanceof StreamResponseError ? error.reason
       : isRecord(error) && "traceReason" in error ? String(error.traceReason) : failureReason;
@@ -740,6 +813,8 @@ export interface ChatCompletionOptions {
   /** 模型 id */
   model: string;
   messages: ChatMessage[];
+  /** 本地文档原件所在的会话缓存目录，不发送给模型。 */
+  documentScope?: string | null;
   /** 中断信号（如用户点了停止）；与超时任一触发都会中止请求 */
   signal?: AbortSignal;
   /** 单次请求超时（毫秒）；到点自动中止并抛出 AbortError。不传表示不额外限时 */
@@ -803,6 +878,7 @@ async function requestChatCompletionOnce(options: ChatCompletionOptions): Promis
     else options.signal.addEventListener("abort", forwardAbort, { once: true });
   }
 
+  const hasDocuments = hasDocumentInput(options.messages);
   try {
     const url = chatEndpoint(options.url);
     const requestBody = {
@@ -813,7 +889,9 @@ async function requestChatCompletionOnce(options: ChatCompletionOptions): Promis
     };
     options.trace?.({ kind: "request", payload: requestBody });
     options.trace?.({ kind: "event", name: "request_metadata", data: { url, transport: isDesktopRuntime() ? "desktop" : "browser" } });
-    const body = JSON.stringify(requestBody);
+    const body = JSON.stringify(hasDocuments
+      ? { ...requestBody, messages: await materializeDocuments(options.messages, options.documentScope, controller.signal) }
+      : requestBody);
 
     if (controller.signal.aborted) throw controller.signal.reason;
     failureReason = "transport_error";
@@ -868,7 +946,8 @@ async function requestChatCompletionOnce(options: ChatCompletionOptions): Promis
     controller.signal.throwIfAborted();
     options.trace?.({ kind: "done", reason: "response_received", completed: true });
     return payload.choices?.[0]?.message?.content ?? "";
-  } catch (error) {
+  } catch (caught) {
+    const error = hasDocuments ? withDocumentHint(caught) : caught;
     const reason = error instanceof StreamResponseError ? error.reason : failureReason;
     options.trace?.({ kind: "error", message: describeTraceError(error), reason: controller.signal.aborted ? "aborted" : reason });
     throw error;

@@ -23,6 +23,7 @@ export function restorePreferences(raw: unknown, current: AppStore): AppStore {
   const state = { ...current, ...saved };
   // 同版本恢复不会经过 migratePersistedState，也需校验轮数上限。
   state.maxToolRounds = normalizeToolRounds(state.maxToolRounds);
+  state.documentMode = saved.documentMode === "smart" ? "smart" : "original";
   const b: LocalBinding | undefined = offlineChat?.binding;
   if (!b || typeof b.root !== "string" || typeof b.python !== "string" || typeof b.model?.path !== "string"
     || typeof b.model.stamp !== "string" || !Number.isSafeInteger(b.model.modifiedMs)
@@ -68,6 +69,7 @@ export function selectPersistedState(state: AppStore) {
     contextOutputReserveTokens: state.contextOutputReserveTokens,
     // 模型请求重试次数是设备级偏好：重启后保持用户调过的值
     modelRetryCount: state.modelRetryCount,
+    documentMode: state.documentMode,
     knowledgeFileLimitMb: state.knowledgeFileLimitMb,
     // 图片输入手动开关跟着落盘：它是设备级偏好，重启后不应被重置
     imageInputEnabled: state.imageInputEnabled,
@@ -119,6 +121,7 @@ export function migratePersistedState(persisted: unknown): ReturnType<typeof sel
   next.modelTraceEnabled = next.modelTraceEnabled === true;
   // 模型请求重试次数：缺字段补默认值（旧数据升级不应静默变成「从不重试」），非法取值收敛到合法区间
   next.modelRetryCount = normalizeModelRetryCount(next.modelRetryCount);
+  next.documentMode = next.documentMode === "smart" ? "smart" : "original";
   next.knowledgeFileLimitMb = normalizeKnowledgeFileMb(next.knowledgeFileLimitMb);
   // 模型来源分两种缺省，语义完全不同，不能合并处理：
   // - 存储里压根没有这个键 = 老版本升级上来，按历史唯一行为补 "remote"，不要求用户重新选择；

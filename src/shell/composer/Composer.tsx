@@ -84,6 +84,7 @@ export function Composer({
   const [highlight, setHighlight] = useState(0);
   const [draft] = useState(() => { const s = useAppStore.getState(); return attachmentDraftFor(draftKey(s.cachePath, s.activeThreadId)); });
   const { attachments, pending, notice } = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
+  const documentMode = useAppStore((state) => state.documentMode);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -157,7 +158,7 @@ export function Composer({
   /**
    * 读取粘贴/拖拽进来的文件；当前模型不支持图片或类型不合法时给出提示。
    *
-   * 立即记录读取中的批次，原生路径还原、PDF 提取和 FileReader 全部完成后才允许发送。
+   * 立即记录读取中的批次，原生路径还原与附件保存全部完成后才允许发送。
    */
   const addFiles = useCallback(
     (batch: Promise<AttachmentBatch>) => {
@@ -483,6 +484,11 @@ export function Composer({
           {!offline && videoAvailable && !supportsImages && attachments.some((a) => a.kind === "image") && (
             <div className="attach-notice">图片可用作视频首帧。当前聊天模型仅读取附件名称。</div>
           )}
+          {!offline && attachments.some((a) => a.kind === "document") && (
+            <div className="attach-notice">{documentMode === "smart"
+              ? "智能兼容：先发原件。服务不支持时，经确认改发文字或 PDF 页面图；不支持图片时使用离线 OCR。"
+              : "发送时，文档原文件会提交给当前模型服务。可读取的格式以该服务为准。"}</div>
+          )}
           {!offline && attachments.some((a) => a.kind === "audio") && (
             <div className="attach-notice">音视频保留为原文件。需要转写时，请输入“转成文字”。</div>
           )}
@@ -495,8 +501,8 @@ export function Composer({
           {pending > 0 ? <div className="attach-notice muted" role="status">正在添加附件…</div> : null}
           {dragging ? (
             <div className="attach-notice">
-              <Icon name="image" size={12} />
-              松开鼠标即可添加图片、PDF、音视频或文本文件
+              <Icon name="paperclip" size={12} />
+              松开鼠标即可添加 PDF、Office 文档、文本、图片或音视频
             </div>
           ) : null}
           {slashOpen ? (

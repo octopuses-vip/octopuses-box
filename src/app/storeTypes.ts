@@ -179,6 +179,10 @@ export interface AppStore {
   contextOutputReserveTokens: number;
   setContextOutputReserveTokens: (value: number) => void;
 
+  /** 服务模型文档输入；智能兼容仍须逐次运行取得明确同意。 */
+  documentMode: "original" | "smart";
+  setDocumentMode: (mode: "original" | "smart") => void;
+
   /* ---------- 模型请求自动重试 ---------- */
   /**
    * 模型请求失败后的自动重试次数（开发者 Jan）。

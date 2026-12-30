@@ -29,6 +29,9 @@ importers:
       '@tesseract.js-data/eng':
         specifier: 1.0.0
         version: 1.0.0
+      '@xmldom/xmldom':
+        specifier: ^0.9.12
+        version: 0.9.12
       '@xterm/addon-fit':
         specifier: ^0.11.0
         version: 0.11.0
@@ -63,8 +66,8 @@ importers:
         specifier: 7.0.0
         version: 7.0.0
       tesseract.js-core:
-        specifier: 6.1.2
-        version: 6.1.2
+        specifier: 7.0.0
+        version: 7.0.0
       three:
         specifier: ^0.186.1
         version: 0.186.1
@@ -90,9 +93,6 @@ importers:
       '@vitejs/plugin-react':
         specifier: ^6.0.2
         version: 6.1.1(vite@8.3.1(@types/node@26.6.4)(esbuild@0.28.2)(tsx@4.23.15))
-      '@xmldom/xmldom':
-        specifier: ^0.9.12
-        version: 0.9.12
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
@@ -1095,9 +1095,6 @@ packages:
 
   style-to-object@1.0.14:
     resolution: {integrity: sha512-LIN7rULI0jBscWQYaSswptyderlarFkjQ+t79nzty8tcIAceVomEVlLzH5VP4Cmsv6MtKhs7qaAiwlcp+Mgaxw==}
-
-  tesseract.js-core@6.1.2:
-    resolution: {integrity: sha512-pv4GjmramjdObhDyR1q85Td8X60Puu/lGQn7Kw2id05LLgHhAcWgnz6xSdMCSxBMWjQDmMyDXPTC2aqADdpiow==}
 
   tesseract.js-core@7.0.0:
     resolution: {integrity: sha512-WnNH518NzmbSq9zgTPeoF8c+xmilS8rFIl1YKbk/ptuuc7p6cLNELNuPAzcmsYw450ca6bLa8j3t0VAtq435Vw==}
@@ -2265,8 +2262,6 @@ snapshots:
   style-to-object@1.0.14:
     dependencies:
       inline-style-parser: 0.2.7
-
-  tesseract.js-core@6.1.2: {}
 
   tesseract.js-core@7.0.0: {}
 

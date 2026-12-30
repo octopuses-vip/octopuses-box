@@ -1,4 +1,13 @@
 import { build } from 'esbuild';
+import { cpSync } from 'node:fs';
+import { copyOcrAssets } from './sync-cv-assets.mjs';
+
+// Both dev and release must work offline, including scanned JBIG2/JPX pages.
+// Copy the packaged licenses alongside PDF.js resources. No model downloads here.
+for (const dir of ['cmaps', 'standard_fonts', 'wasm']) {
+  cpSync(`node_modules/pdfjs-dist/${dir}`, `public/pdf-assets/${dir}`, { recursive: true });
+}
+copyOcrAssets();
 
 // 仅替换执行器所在进程的桌面适配器，不影响 Vite 的 WebView 构建。
 await build({

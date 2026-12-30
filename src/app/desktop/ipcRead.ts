@@ -3,7 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 const CHUNK_BYTES = 26 * 1024;
 
 /** 内联返回 JSON 值，只有带 readId 的对象是快照描述。 */
-export async function readSnapshot<T>(command: string, query: Record<string, unknown>, label: string): Promise<T> {
+export async function readSnapshot<T>(command: string, query: Record<string, unknown>, label: string, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   const invalid = `${label}快照无效或已过期`;
   const parse = (body: string) => {
     try { return JSON.parse(body); }
@@ -19,6 +20,7 @@ export async function readSnapshot<T>(command: string, query: Record<string, unk
     const parts: string[] = [];
     let offset = 0;
     while (offset < bytes) {
+      signal?.throwIfAborted();
       const chunk = await invoke<string>('journal_read_chunk', { readId, offset });
       if (typeof chunk !== 'string' || !chunk) throw new Error(invalid);
       const length = encoder.encode(chunk).length;

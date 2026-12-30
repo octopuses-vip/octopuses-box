@@ -109,6 +109,8 @@ export function SettingsPage() {
   const remoteModels = useAppStore((state) => state.remoteModels);
   const imageInputEnabled = useAppStore((state) => state.imageInputEnabled);
   const setImageInputEnabled = useAppStore((state) => state.setImageInputEnabled);
+  const documentMode = useAppStore((state) => state.documentMode);
+  const setDocumentMode = useAppStore((state) => state.setDocumentMode);
   const modelTraceEnabled = useAppStore((state) => state.modelTraceEnabled);
   const setModelTraceEnabled = useAppStore((state) => state.setModelTraceEnabled);
   const maxToolRounds = useAppStore((state) => state.maxToolRounds);
@@ -592,6 +594,22 @@ export function SettingsPage() {
             >
               {supportsImages ? "已开启" : "已关闭"}
             </button>
+          </div>
+          <div className="list-row">
+            <span className="list-row__main">
+              <span className="list-row__title">文档发送模式</span>
+              <span className="list-row__desc">
+                {documentMode === "smart"
+                  ? "先发原件。服务明确拒绝文件输入时，经你确认才在本地提取文字，将 PDF 扫描页和图文混合页转成整页图发给同一模型。不支持图片时使用离线 OCR。多页可能分批计费。"
+                  : "只向当前模型服务发送文档原件。若服务不支持，可选智能兼容模式，在确认后改发文字或 PDF 页面图。"}
+              </span>
+            </span>
+            <Segmented
+              ariaLabel="文档发送模式"
+              options={[{ value: "original", label: "原件模式" }, { value: "smart", label: "智能兼容模式" }]}
+              value={documentMode}
+              onChange={setDocumentMode}
+            />
           </div>
           <ImageGenerationModelSetting />
           <label className="list-row">

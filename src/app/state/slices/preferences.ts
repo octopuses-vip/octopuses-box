@@ -34,6 +34,8 @@ export const createPreferencesSlice: StoreSlice<
   | "setContextCompactThresholdTokens"
   | "modelTraceEnabled"
   | "setModelTraceEnabled"
+  | "documentMode"
+  | "setDocumentMode"
   | "modelRetryCount"
   | "knowledgeFileLimitMb"
   | "setKnowledgeFileLimitMb"
@@ -106,6 +108,9 @@ export const createPreferencesSlice: StoreSlice<
   modelTraceEnabled: false,
 
   setModelTraceEnabled: (modelTraceEnabled) => set({ modelTraceEnabled }),
+
+  documentMode: "original",
+  setDocumentMode: (mode) => set({ documentMode: mode === "smart" ? "smart" : "original" }),
 
   // 模型请求失败后的自动重试次数：默认 3 次；0 表示失败立即停止任务
   modelRetryCount: DEFAULT_MODEL_RETRY_COUNT,

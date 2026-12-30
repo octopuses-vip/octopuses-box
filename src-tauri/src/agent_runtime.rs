@@ -197,6 +197,7 @@ fn allowed(cmd: &str) -> bool {
             | "review_github"
             | "context_read_path"
             | "file_read_bytes"
+            | "document_attachment_read"
             | "office_render"
             | "web_fetch"
             | "browser_preview_open"

@@ -1,4 +1,8 @@
 import { runtime, type RuntimeHandle } from '../app/desktop/agentRuntime';
+import { localPdfConverter } from '../model/pdfPages';
+import { createPdfResponder, type PdfJob } from '../model/pdfTransfer';
+import { documentFormat } from '../model/documentFormats';
+import { useContextLimits } from '../context/requestBudget';
 import { useAppStore } from '../app/state';
 import type { Message, Thread } from '../app/types';
 import { taskKey, taskState, useTaskStore, type TaskState } from '../tasks/store';
@@ -8,7 +12,7 @@ import { agentMirrors, sessionWrites } from '../cache/sessionPersistence';
 import { enqueueRequest, pendingApprovals, runSlot, type AgentExecutor, type AgentExecutionResult } from './useAgentRunShared';
 
 interface Conversation { thread: Thread; messages: Message[] }
-interface Snapshot extends Conversation { children?: Conversation[]; task: TaskState; pending: string[] }
+interface Snapshot extends Conversation { children?: Conversation[]; task: TaskState; pending: string[]; pdfJobs?: PdfJob[] }
 const attaching = new Map<string, RuntimeHandle>();
 
 /** Jan：只合并执行器拥有的上下文，不回滚用户在页面上改过的工作区、标题或权限。 */
@@ -57,12 +61,14 @@ export const desktopExecute: AgentExecutor = async (threadId, _prompt, _attachme
     const projectId = state.threads.find(t => t.id === threadId)?.projectId;
     const memory = { enabled, chats: { [key]: chats[key] }, entries: enabled && chats[key]?.use !== false
       ? entries.filter(m => m.scope === scope && (!m.projectId || m.projectId === projectId)).slice(-30) : [] };
-    await runtime.start(id, threadId, scope, JSON.stringify({ store, active, memory, startedAt: slot.startedAt, task: taskState(key) }));
+    const contextLimits = useContextLimits.getState().limits;
+    await runtime.start(id, threadId, scope, JSON.stringify({ store, active, memory, contextLimits, startedAt: slot.startedAt, task: taskState(key) }));
   }
   const send = (command: object) => runtime.signal(id, command).catch(error => useAppStore.getState().showNotice(`任务指令发送失败：${String(error)}`));
   const stop = () => void send({ abort: true });
   signal.addEventListener('abort', stop);
   if (signal.aborted) stop();
+  const pdf = createPdfResponder(localPdfConverter(scope), packet => runtime.signal(id, { pdf: packet }), signal);
   const approvals = new Set<string>();
   const clear = () => { for (const item of approvals) pendingApprovals.delete(item); approvals.clear(); };
   const unsubscribe = useAppStore.subscribe((next, prev) => {
@@ -83,6 +89,9 @@ export const desktopExecute: AgentExecutor = async (threadId, _prompt, _attachme
           pendingApprovals.set(itemId, { resolve: approved => void send({ itemId, approved }) });
         }
         project(snapshot, key);
+        pdf.update(snapshot.pdfJobs ?? [], input => [snapshot, ...snapshot.children ?? []].some(conversation =>
+          conversation.messages.some(m => m.role === 'user' && m.attachments?.some(file =>
+            file.kind === 'document' && file.id === input.id && file.size === input.size && documentFormat(file.name, file.mime) === 'pdf'))));
       }
       after = frame.seq;
       if (frame.result || frame.error) {
@@ -95,7 +104,7 @@ export const desktopExecute: AgentExecutor = async (threadId, _prompt, _attachme
       await new Promise(resolve => setTimeout(resolve, 250));
     }
   } finally {
-    clear(); unsubscribe(); signal.removeEventListener('abort', stop);
+    pdf.close(); clear(); unsubscribe(); signal.removeEventListener('abort', stop);
   }
 };
 

@@ -37,17 +37,19 @@ export function decodeContextText(bytes: Uint8Array): string {
 }
 
 /** 函数级说明（开发者 Jan）：执行 readContextFile 的单一职责，并返回可供调用方继续处理的结果。 */
-export async function readContextFile(name: string, bytes: Uint8Array<ArrayBuffer>, maxBytes = MAX_CONTEXT_FILE_BYTES): Promise<string> {
+export async function readContextFile(name: string, bytes: Uint8Array<ArrayBuffer>, maxBytes = MAX_CONTEXT_FILE_BYTES, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error("文件大小上限无效");
   if (bytes.length > maxBytes) throw new Error(`文件超过 ${maxBytes / (1024 * 1024)} MB，请调整上传限制或拆分后添加`);
   const extension = name.split(".").at(-1)?.toLowerCase() ?? "";
   if (["docx", "xlsx", "pptx"].includes(extension)) {
     const { readOfficeText } = await import("./officeText");
+    signal?.throwIfAborted();
     return readOfficeText(extension, bytes);
   }
   if (extension === "pdf" || new TextDecoder().decode(bytes.subarray(0, 5)) === "%PDF-") {
     const { readPdfText } = await import("../model/pdfAttachment");
-    return readPdfText(new File([bytes], name, { type: "application/pdf" }));
+    return readPdfText(new File([bytes], name, { type: "application/pdf" }), signal);
   }
   if (["doc", "xls", "ppt", "rtf"].includes(extension)) {
     throw new Error("此格式暂不支持，请转换为 DOCX、XLSX、PPTX、PDF 或纯文本后添加");
